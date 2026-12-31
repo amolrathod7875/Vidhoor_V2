@@ -19,7 +19,10 @@ def main() -> int:
     import pytest
 
     # No caller-controlled pytest plugins or collection arguments.
-    return int(pytest.main(["-c", "pytest.ini", "-q", "--tb=short", "-rxXs", "backend/tests"]))
+    result = pytest.main(["-c", "pytest.ini", "-q", "--tb=short", "-rxXs", "backend/tests"])
+    if offline_guard.violations() and result == pytest.ExitCode.OK:
+        return int(pytest.ExitCode.TESTS_FAILED)
+    return int(result)
 
 
 if __name__ == "__main__":

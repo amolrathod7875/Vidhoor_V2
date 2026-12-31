@@ -1,5 +1,7 @@
 # Vidhoor 2.0 Phase 0A.0 implementation report
 
+This is the original Phase 0A.0 report. The independent review found cold-import and isolation gaps in the original run. See [the remediation report](PHASE_0A_0_REMEDIATION_REPORT.md) for current results and the supported boundary.
+
 Reviewed the [v9 master plan](plans/Vidhoor_2.0_Final_13_Module_Implementation_Plan.txt), [repository audit](VIDHOOR_2_AUDIT.md) and [independent audit](VIDHOOR_2_INDEPENDENT_AUDIT.md). The working tree started clean on local `main` at `6ac910c` (`plan finalized`), aligned with the locally recorded `origin/main`. Validation used Python 3.11.15 and pytest 8.4.2 in the existing `vidhoor` Conda environment on Windows.
 
 ## Run the offline suite
@@ -8,7 +10,7 @@ From the repository root, with `vidhoor` active:
 
 ```powershell
 conda activate vidhoor
-python -m backend.tests.run_offline
+python -B -m backend.tests.run_offline
 ```
 
 Use this entry point for routine backend execution. It disables third-party pytest plugin autoload before importing pytest. The root pytest configuration also confines normal discovery to `backend/tests`. The root conftest rejects explicitly selected operational scripts before collection, and the offline policy excludes tests marked `network` or `integration` even if selected by name. There is no live mode in this runner. Test failures, collection errors, strict unexpected passes and recorded prohibited operations produce nonzero exits.

@@ -1,5 +1,9 @@
 # Backend - Vidhoor Legal Copilot
 
+## Offline backend tests
+
+From the repository root, activate the existing `vidhoor` Conda environment and run `python -B -m backend.tests.run_offline`. This entry point installs the guard before pytest starts and excludes operational scripts and live integrations. It confines test writes and SQLite storage to disposable paths and blocks ordinary Python networking, subprocesses and guarded provider entry points. The guard is intended for trusted tests. It does not replace operating-system isolation for arbitrary native code. See [the Phase 0A.0 remediation report](../PHASE_0A_0_REMEDIATION_REPORT.md) for the verified boundary and probe results.
+
 FastAPI backend for legal chat, retrieval, drafting, OCR/FIR analysis, evidence handling, and chat history persistence.
 
 ## Tech Stack

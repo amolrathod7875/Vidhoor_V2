@@ -123,14 +123,21 @@ def synthetic_public_root(tmp_path_factory):
 
 @pytest.fixture
 def app_client(monkeypatch, sqlite_repo, provider_stubs, qdrant_stub, firebase_verifier, synthetic_public_root):
-    # Replace the static directory during import so routes cannot reference the
-    # checkout's actual corpus or SQLite directory.
-    import fastapi.staticfiles
+    from fastapi.staticfiles import StaticFiles
     from fastapi.testclient import TestClient
+    from starlette.routing import Mount
 
-    static_files = fastapi.staticfiles.StaticFiles
-    monkeypatch.setattr(fastapi.staticfiles, "StaticFiles", lambda **kw: static_files(directory=synthetic_public_root))
     import main
+
+    routes = main.app.router.routes
+    legal_routes = [route for route in routes if getattr(route, "path", None) == "/legal"]
+    if len(legal_routes) > 1 or any(not isinstance(route, Mount) for route in legal_routes):
+        pytest.fail("Cannot safely replace an unexpected /legal route")
+    synthetic_mount = Mount("/legal", app=StaticFiles(directory=synthetic_public_root), name="legal")
+    isolated_routes = [synthetic_mount if route in legal_routes else route for route in routes]
+    if not legal_routes:
+        isolated_routes.append(synthetic_mount)
+    monkeypatch.setattr(main.app.router, "routes", isolated_routes)
 
     monkeypatch.setattr(main, "get_chat_repo", lambda: sqlite_repo)
     monkeypatch.setattr(main, "get_llm_engine", lambda: provider_stubs.groq)
