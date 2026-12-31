@@ -19,6 +19,11 @@ from agentic_rag import AgenticRagConfig, AgenticRagRunner, RouterDecision
 LOG_DIR = Path(__file__).resolve().parent / "test_logs"
 
 
+@pytest.fixture(autouse=True)
+def isolate_test_logs(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "LOG_DIR", tmp_path / "test_logs")
+
+
 def _log_case(name: str, payload: dict) -> None:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     stamped = datetime.utcnow().isoformat()

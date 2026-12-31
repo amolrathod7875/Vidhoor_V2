@@ -18,7 +18,7 @@ import pytest
 # Import the module under test without importing qdrant_manager top-level
 # ---------------------------------------------------------------------------
 @pytest.fixture()
-def qdrant_manager_module():
+def qdrant_manager_module(monkeypatch):
     """Import qdrant_manager with mocked qdrant_client so heavy deps are absent."""
     # Ensure backend/ is importable as a package root.
     backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -28,9 +28,9 @@ def qdrant_manager_module():
     # Pre-seed mocked qdrant_client before import.
     fake_qdrant = types.ModuleType("qdrant_client")
     fake_models = types.ModuleType("qdrant_client.models")
-    sys.modules["qdrant_client"] = fake_qdrant
-    sys.modules["qdrant_client.models"] = fake_models
-    sys.modules["sentence_transformers"] = types.ModuleType("sentence_transformers")
+    monkeypatch.setitem(sys.modules, "qdrant_client", fake_qdrant)
+    monkeypatch.setitem(sys.modules, "qdrant_client.models", fake_models)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", types.ModuleType("sentence_transformers"))
 
     spec = importlib.util.spec_from_file_location(
         "qdrant_manager",

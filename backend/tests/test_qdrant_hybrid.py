@@ -17,17 +17,6 @@ if str(BACKEND_DIR) not in sys.path:
 # Skip all tests in this file if Qdrant is not available
 pytest.importorskip("qdrant_client")
 
-# Check if BGE-M3 is available; skip integration tests if not
-# Note: Import succeeds on this machine but model instantiation fails due to
-# memory constraints. Integration tests requiring actual BGE-M3 inference are
-# skipped on low-RAM environments and should be run on OCI/GPU hardware.
-_BGE_AVAILABLE = False
-try:
-    from FlagEmbedding.inference.embedder.encoder_only.m3 import M3Embedder  # noqa: F401
-    _BGE_AVAILABLE = True
-except Exception:
-    _BGE_AVAILABLE = False
-
 # Integration tests require both Qdrant AND working BGE-M3 inference.
 # Set RUN_QDRANT_INTEGRATION=1 to force-run them on capable hardware.
 _RUN_INTEGRATION = os.environ.get("RUN_QDRANT_INTEGRATION", "0").strip() == "1"
@@ -170,6 +159,7 @@ class TestSnippetHelpers:
 # Integration tests (require running Qdrant + BGE-M3)
 # ---------------------------------------------------------------------------
 
+@pytest.mark.integration
 @pytest.mark.skipif(
     not _RUN_INTEGRATION,
     reason="Integration tests require RUN_QDRANT_INTEGRATION=1 and working BGE-M3 inference",

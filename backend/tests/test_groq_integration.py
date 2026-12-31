@@ -15,6 +15,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from llm_engine import LLMEngine
 
 
+@pytest.mark.integration
 @pytest.mark.skipif(
     os.environ.get("RUN_GROQ_INTEGRATION") != "1",
     reason="Real Groq integration test disabled",
