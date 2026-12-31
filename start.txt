@@ -1,0 +1,13 @@
+cd backend
+
+conda activate vidhoor
+
+docker compose -f docker-compose.qdrant.yml up -d
+
+python scripts/diag_qdrant.py
+
+python -m uvicorn main:app --host 127.0.0.1 --port 8001 --reload
+
+# for tests:
+cd backend
+pytest

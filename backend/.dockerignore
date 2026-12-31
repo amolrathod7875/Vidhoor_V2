@@ -1,0 +1,17 @@
+.env
+.env.example
+wallet/
+data/
+chroma/
+.git/
+.gitignore
+__pycache__/
+*.pyc
+.venv/
+.kilo/
+plans/
+tests/
+*.log
+node_modules/
+*firebase*admin*.json
+vidhoor-*-firebase-*.json

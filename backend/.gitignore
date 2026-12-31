@@ -1,0 +1,15 @@
+# Oracle Database Wallet Files
+wallet/
+*.zip
+*.sso
+*.p12
+
+# Environment Variables (CRITICAL)
+.env
+chroma/
+__pycache__/
+data/
+
+# OCR/API credential files (SECURITY - DO NOT COMMIT)
+vidhoor-239930f200a8.json
+vidhoor-18df7-firebase-adminsdk-fbsvc-7afa59a5c4.json
