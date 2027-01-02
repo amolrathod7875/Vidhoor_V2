@@ -26,7 +26,11 @@ except Exception:
 logger = logging.getLogger(__name__)
 
 
-class OracleChatHistoryRepository:
+from services.draft_revisions import capture_revision, read_revision
+from services.job_repository import JobRepository
+
+
+class OracleChatHistoryRepository(JobRepository):
 	"""Repository for persisting and reading user chat history in Oracle DB."""
 
 	def __init__(self) -> None:
@@ -39,6 +43,9 @@ class OracleChatHistoryRepository:
 		self.config_dir = self._resolve_optional_path(os.environ.get("ORACLE_CONFIG_DIR"))
 		self.wallet_location = self._resolve_optional_path(os.environ.get("ORACLE_WALLET_LOCATION"))
 		self.wallet_password = os.environ.get("ORACLE_WALLET_PASSWORD")
+		self._schema = os.getenv("ORACLE_SCHEMA", "").strip().upper()
+		if self._schema and not re.fullmatch(r"[A-Z][A-Z0-9_]{0,127}", self._schema):
+			raise ValueError("Invalid Oracle runtime schema")
 		self._pool_max = int(os.environ.get("ORACLE_POOL_MAX", "") or "0")
 		if self._pool_max < 0:
 			raise ValueError("ORACLE_POOL_MAX cannot be negative")
@@ -61,7 +68,18 @@ class OracleChatHistoryRepository:
 		return str((self._base_dir / raw).resolve())
 
 	def _connect(self) -> oracledb.Connection:
-		"""Create an Oracle connection with optional wallet configuration."""
+		"""Acquire a connection with the intended schema set on each checkout."""
+		connection = self._acquire()
+		if self._schema:
+			try:
+				with connection.cursor() as cursor:
+					cursor.execute(f"ALTER SESSION SET CURRENT_SCHEMA = {self._schema}")
+			except BaseException:
+				connection.close()
+				raise
+		return connection
+
+	def _acquire(self) -> oracledb.Connection:
 		connect_kwargs: dict[str, Any] = {
 			"user": self.user,
 			"password": self.password,
@@ -89,184 +107,20 @@ class OracleChatHistoryRepository:
 		return self._pool.acquire()
 
 	def initialize_schema(self) -> None:
-		"""Create chat session/message tables when they do not already exist."""
-		ddl_statements = [
-			"""
-			CREATE TABLE vidhoor_chat_sessions (
-				session_id VARCHAR2(128) PRIMARY KEY,
-				user_id VARCHAR2(256) NOT NULL,
-				title VARCHAR2(512),
-				pinned NUMBER(1) DEFAULT 0 NOT NULL,
-				created_at TIMESTAMP DEFAULT SYSTIMESTAMP,
-				updated_at TIMESTAMP DEFAULT SYSTIMESTAMP
-			)
-			""",
-			"""
-			CREATE TABLE vidhoor_chat_messages (
-				message_id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-				session_id VARCHAR2(128) NOT NULL,
-				user_id VARCHAR2(256) NOT NULL,
-				role VARCHAR2(32) NOT NULL,
-				content CLOB NOT NULL,
-				masked_entities CLOB,
-				citations_json CLOB,
-				follow_ups_json CLOB,
-				overall_confidence NUMBER,
-				created_at TIMESTAMP DEFAULT SYSTIMESTAMP,
-				CONSTRAINT fk_vidhoor_chat_session
-					FOREIGN KEY (session_id) REFERENCES vidhoor_chat_sessions(session_id)
-			)
-			""",
-			"""
-			CREATE INDEX idx_vidhoor_chat_sessions_user
-			ON vidhoor_chat_sessions(user_id, updated_at)
-			""",
-			"""
-			CREATE INDEX idx_vidhoor_chat_messages_session
-			ON vidhoor_chat_messages(session_id, created_at)
-			""",
-			"""
-			CREATE TABLE vidhoor_user_evidence (
-				evidence_id VARCHAR2(128) PRIMARY KEY,
-				user_id VARCHAR2(256) NOT NULL,
-				session_id VARCHAR2(128),
-				file_name VARCHAR2(512) NOT NULL,
-				file_extension VARCHAR2(32),
-				encryption_alg VARCHAR2(64),
-				key_id VARCHAR2(256),
-				iv_b64 CLOB,
-				encrypted_payload_b64 CLOB,
-				masked_summary CLOB,
-				masked_analysis CLOB,
-				created_at TIMESTAMP DEFAULT SYSTIMESTAMP,
-				updated_at TIMESTAMP DEFAULT SYSTIMESTAMP
-			)
-			""",
-			"""
-			CREATE INDEX idx_vidhoor_user_evidence_user
-			ON vidhoor_user_evidence(user_id, created_at)
-			""",
-			"""
-			CREATE TABLE vidhoor_user_drafts (
-				draft_id VARCHAR2(128) PRIMARY KEY,
-				user_id VARCHAR2(256) NOT NULL,
-				email_id VARCHAR2(320),
-				session_id VARCHAR2(128),
-				application_type VARCHAR2(64) NOT NULL,
-				title VARCHAR2(512),
-				draft_content CLOB NOT NULL,
-				draft_meta_json CLOB,
-				delivery_status VARCHAR2(64) DEFAULT 'generated' NOT NULL,
-				last_delivery_error VARCHAR2(1000),
-				emailed_at TIMESTAMP,
-				created_at TIMESTAMP DEFAULT SYSTIMESTAMP,
-				updated_at TIMESTAMP DEFAULT SYSTIMESTAMP
-			)
-			""",
-			"""
-			CREATE INDEX idx_vidhoor_user_drafts_user
-			ON vidhoor_user_drafts(user_id, created_at)
-			""",
-			"""
-			CREATE TABLE vidhoor_share_snapshots (
-				token_hash VARCHAR2(64) PRIMARY KEY,
-				owner_id VARCHAR2(256) NOT NULL,
-				session_id VARCHAR2(128) NOT NULL,
-				title VARCHAR2(512) NOT NULL,
-				messages_json CLOB NOT NULL,
-				expires_at NUMBER NOT NULL
-			)
-			""",
-			"""
-			CREATE INDEX idx_vidhoor_share_session
-			ON vidhoor_share_snapshots(session_id, owner_id)
-			""",
-			"""
-			CREATE TABLE vidhoor_user_feedback (
-				feedback_id VARCHAR2(128) PRIMARY KEY,
-				user_id VARCHAR2(256),
-				user_email VARCHAR2(320),
-				message CLOB NOT NULL,
-				allow_follow_up NUMBER(1) DEFAULT 0 NOT NULL,
-				page_url VARCHAR2(1000),
-				user_agent VARCHAR2(2000),
-				app_version VARCHAR2(64),
-				context VARCHAR2(256),
-				status VARCHAR2(32) DEFAULT 'new' NOT NULL,
-				created_at TIMESTAMP DEFAULT SYSTIMESTAMP,
-				updated_at TIMESTAMP DEFAULT SYSTIMESTAMP
-			)
-			""",
-			"""
-			CREATE INDEX idx_vidhoor_user_feedback_created
-			ON vidhoor_user_feedback(created_at)
-			""",
-			"""
-			CREATE INDEX idx_vidhoor_user_feedback_status
-			ON vidhoor_user_feedback(status, created_at)
-			""",
-			"""
-			CREATE INDEX idx_vidhoor_user_feedback_user
-			ON vidhoor_user_feedback(user_id, created_at)
-			""",
-		]
+		"""Verify migrations using the runtime account without requiring DDL privileges."""
+		from services.oracle_migrations import verify_schema
 
+		with self._connect() as connection, connection.cursor() as cursor:
+			verify_schema(cursor)
+
+	def migrate_schema(self) -> tuple[str, ...]:
+		"""Run pending migrations with an explicitly configured schema-owner account."""
+		from services.oracle_migrations import apply_migrations
+
+		if self._schema and self.user.upper() != self._schema:
+			raise PermissionError("Migration requires the configured schema owner's account")
 		with self._connect() as connection:
-			with connection.cursor() as cursor:
-				for statement in ddl_statements:
-					try:
-						cursor.execute(statement)
-					except oracledb.DatabaseError as exc:
-						error_obj = exc.args[0]
-						# ORA-00955: name is already used by an existing object
-						if getattr(error_obj, "code", None) == 955:
-							continue
-						raise
-			connection.commit()
-
-		# Backward compatibility for existing databases created before pinned column.
-		with self._connect() as connection:
-			with connection.cursor() as cursor:
-				try:
-					cursor.execute(
-						"ALTER TABLE vidhoor_chat_sessions ADD (pinned NUMBER(1) DEFAULT 0 NOT NULL)"
-					)
-				except oracledb.DatabaseError as exc:
-					error_obj = exc.args[0]
-					# ORA-01430: column being added already exists
-					if getattr(error_obj, "code", None) != 1430:
-						raise
-
-				try:
-					cursor.execute(
-						"ALTER TABLE vidhoor_chat_messages ADD (citations_json CLOB)"
-					)
-				except oracledb.DatabaseError as exc:
-					error_obj = exc.args[0]
-					# ORA-01430: column being added already exists
-					if getattr(error_obj, "code", None) != 1430:
-						raise
-
-				try:
-					cursor.execute(
-						"ALTER TABLE vidhoor_chat_messages ADD (overall_confidence NUMBER)"
-					)
-				except oracledb.DatabaseError as exc:
-					error_obj = exc.args[0]
-					# ORA-01430: column being added already exists
-					if getattr(error_obj, "code", None) != 1430:
-						raise
-
-				try:
-					cursor.execute(
-						"ALTER TABLE vidhoor_chat_messages ADD (follow_ups_json CLOB)"
-					)
-				except oracledb.DatabaseError as exc:
-					error_obj = exc.args[0]
-					# ORA-01430: column being added already exists
-					if getattr(error_obj, "code", None) != 1430:
-						raise
-			connection.commit()
+			return apply_migrations(connection)
 
 	@contextmanager
 	def _transaction(self):
@@ -562,6 +416,21 @@ class OracleChatHistoryRepository:
 			cursor.execute("DELETE FROM vidhoor_chat_sessions WHERE session_id = :session_id AND user_id = :user_id", owner)
 			return cursor.rowcount == 1
 
+	def recent_user_messages(self, user_id: str, session_id: str, limit: int) -> list[str]:
+		"""Return the newest owned user messages, newest first."""
+		with self._connect() as connection, connection.cursor() as cursor:
+			cursor.execute(
+				"""SELECT content FROM (
+				    SELECT msg.content FROM vidhoor_chat_messages msg
+				    JOIN vidhoor_chat_sessions sess ON sess.session_id = msg.session_id
+				    WHERE sess.user_id = :owner AND msg.user_id = :owner
+				        AND sess.session_id = :session AND msg.role = 'user'
+				    ORDER BY msg.created_at DESC, msg.message_id DESC
+				) WHERE ROWNUM <= :limit""",
+				{"owner": user_id, "session": session_id, "limit": limit},
+			)
+			return [row[0].read() if hasattr(row[0], "read") else str(row[0]) for row in cursor.fetchall()]
+
 	def get_session_messages(self, user_id: str, session_id: str) -> list[dict[str, Any]]:
 		"""Return ordered messages for a user-owned session."""
 		with self._connect() as connection:
@@ -841,6 +710,12 @@ class OracleChatHistoryRepository:
 				},
 			)
 
+			capture_revision(cursor, user_id, draft_id)
+
+	def get_draft_revision(self, user_id: str, draft_id: str, revision_id: str) -> dict | None:
+		with self._connect() as connection, connection.cursor() as cursor:
+			return read_revision(cursor, user_id, draft_id, revision_id)
+
 	def save_user_feedback(
 		self,
 		feedback_id: str,
@@ -908,7 +783,7 @@ class OracleChatHistoryRepository:
 					"""
 					SELECT draft_id, user_id, email_id, session_id, application_type,
 					       title, draft_content, draft_meta_json, delivery_status,
-					       last_delivery_error, emailed_at, created_at, updated_at
+					       last_delivery_error, emailed_at, created_at, updated_at, revision_id
 					FROM vidhoor_user_drafts
 					WHERE user_id = :user_id AND draft_id = :draft_id
 					""",
@@ -933,6 +808,7 @@ class OracleChatHistoryRepository:
 			emailed_at,
 			created_at,
 			updated_at,
+			revision_id,
 		) = row
 
 		content = draft_content.read() if hasattr(draft_content, "read") else str(draft_content or "")
@@ -940,6 +816,7 @@ class OracleChatHistoryRepository:
 
 		return {
 			"draft_id": str(draft_id),
+			"revision_id": revision_id,
 			"user_id": str(user_id),
 			"email_id": str(email_id or ""),
 			"session_id": str(session_id or ""),
@@ -1040,20 +917,17 @@ class OracleChatHistoryRepository:
 		if len(updates) == 1:
 			return False
 
-		with self._connect() as connection:
-			with connection.cursor() as cursor:
-				cursor.execute(
-					f"""
-					UPDATE vidhoor_user_drafts
-					SET {', '.join(updates)}
-					WHERE user_id = :user_id AND draft_id = :draft_id
-					""",
-					params,
-				)
-				updated = cursor.rowcount > 0
-			connection.commit()
-
-		return updated
+		updates.extend(["delivery_status = 'generated'", "last_delivery_error = NULL", "emailed_at = NULL"])
+		with self._transaction() as cursor:
+			capture_revision(cursor, user_id, draft_id, missing_only=True)
+			cursor.execute(
+				f"UPDATE vidhoor_user_drafts SET {', '.join(updates)} WHERE user_id = :user_id AND draft_id = :draft_id",
+				params,
+			)
+			if cursor.rowcount != 1:
+				return False
+			capture_revision(cursor, user_id, draft_id)
+			return True
 
 	def mark_draft_delivery(
 		self,
@@ -1062,6 +936,8 @@ class OracleChatHistoryRepository:
 		delivery_status: str,
 		last_delivery_error: str | None = None,
 		emailed_at: bool = False,
+		*,
+		revision_id: str | None = None,
 	) -> bool:
 		"""Update delivery status for a generated draft."""
 		updates = ["delivery_status = :delivery_status", "updated_at = SYSTIMESTAMP"]
@@ -1076,13 +952,17 @@ class OracleChatHistoryRepository:
 		if emailed_at:
 			updates.append("emailed_at = SYSTIMESTAMP")
 
+		revision_guard = ""
+		if revision_id is not None:
+			revision_guard = " AND revision_id = :revision_id"
+			params["revision_id"] = revision_id
 		with self._connect() as connection:
 			with connection.cursor() as cursor:
 				cursor.execute(
 					f"""
 					UPDATE vidhoor_user_drafts
 					SET {', '.join(updates)}
-					WHERE user_id = :user_id AND draft_id = :draft_id
+					WHERE user_id = :user_id AND draft_id = :draft_id{revision_guard}
 					""",
 					params,
 				)

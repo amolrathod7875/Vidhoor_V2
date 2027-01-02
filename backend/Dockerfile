@@ -9,8 +9,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends gcc \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt \
+COPY requirements.txt requirements-distributed.txt ./
+RUN pip install --no-cache-dir -r requirements.txt -r requirements-distributed.txt \
     && python -m spacy download en_core_web_lg
 
 # UID 1000 matches the default VM user, so it can read the mounted secrets.

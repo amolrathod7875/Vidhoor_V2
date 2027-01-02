@@ -50,3 +50,23 @@ def test_extra_citations_cannot_turn_grounded_output_into_an_abstention(replay):
     response["citations"] = replay["responses"]["exact-citation"]["citations"]
     report = evaluate(replay["cases"], lambda case: replay["responses"][case["id"]])
     assert report["summary"]["failed"] == 1
+
+
+def test_replay_comparison_rejects_missing_cases_and_per_case_evidence_loss(tmp_path):
+    from copy import deepcopy
+    from backend.tests.check_eval import compare_reports
+
+    output = tmp_path / "reference.json"
+    assert run_replay(DEFAULT_REPLAY, output) == 0
+    baseline = json.loads(output.read_text(encoding="utf-8"))
+    candidate = deepcopy(baseline)
+    assert compare_reports(baseline, candidate) == []
+    candidate["results"][0]["recall"] = 0
+    assert compare_reports(baseline, candidate) == ["exact-citation"]
+    candidate["results"].pop()
+    with pytest.raises(ValueError, match="unique cases"):
+        compare_reports(baseline, candidate)
+    candidate = deepcopy(baseline)
+    candidate["cases_sha256"] = "changed"
+    with pytest.raises(ValueError, match="frozen"):
+        compare_reports(baseline, candidate)

@@ -315,6 +315,31 @@ class QdrantManager:
     # ------------------------------------------------------------------
     # Health
     # ------------------------------------------------------------------
+    def verify_cloud_collection(self) -> None:
+        """Read the cloud collection contract before serving any requests."""
+        if not self._cloud_url:
+            return
+        if (
+            self.embedding_model_name != "BAAI/bge-m3"
+            or os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3").strip() != "BAAI/bge-m3"
+        ):
+            raise RetrievalUnavailable("Cloud collection requires the reference BGE-M3 model")
+        try:
+            info = self.client.get_collection(self.collection_name)
+            params = info.config.params
+            dense = params.vectors["dense"]
+            sparse = params.sparse_vectors or {}
+            distance = getattr(dense.distance, "value", dense.distance)
+            if dense.size != 1024 or str(distance).casefold() != "cosine" or "sparse" not in sparse:
+                raise ValueError("Incompatible cloud vector schema")
+            datatype = getattr(dense, "datatype", None)
+            if datatype is not None and str(getattr(datatype, "value", datatype)).casefold() != "float32":
+                raise ValueError("Cloud collection requires float32 dense vectors")
+            if info.points_count is None or info.points_count <= 0:
+                raise ValueError("Cloud collection has no indexed evidence")
+        except Exception as exc:
+            raise RetrievalUnavailable("Cloud collection is unavailable or incompatible") from exc
+
     def health_check(self) -> dict[str, Any]:
         """Return Qdrant server health info."""
         try:

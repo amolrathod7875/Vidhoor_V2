@@ -26,7 +26,13 @@ def approved_files(manifest: Path | None = None) -> set[str]:
 
 
 def public_file(root: Path, name: str, manifest: Path | None = None) -> Path | None:
-    if name not in approved_files(manifest) or "\\" in name or ":" in name:
+    if name not in approved_files(manifest):
+        return None
+    return _resolve_public_file(root, name)
+
+
+def _resolve_public_file(root: Path, name: str) -> Path | None:
+    if "\\" in name or ":" in name:
         return None
     relative = PurePosixPath(name)
     if relative.is_absolute() or relative.as_posix() != name or any(part.startswith(".") for part in relative.parts):
@@ -46,7 +52,7 @@ def public_file(root: Path, name: str, manifest: Path | None = None) -> Path | N
 
 
 def list_public_files(root: Path, manifest: Path | None = None) -> list[tuple[str, Path]]:
-    found = ((name, public_file(root, name, manifest)) for name in sorted(approved_files(manifest), key=str.lower))
+    found = ((name, _resolve_public_file(root, name)) for name in sorted(approved_files(manifest), key=str.lower))
     return [(name, path) for name, path in found if path is not None]
 
 

@@ -1,0 +1,67 @@
+x-inventory-runtime: &inventory-runtime
+  VIDHOOR_STORAGE_BACKEND: oracle
+  ORACLE_SCHEMA: "${ORACLE_SCHEMA:-}"
+  ORACLE_USER: "${ORACLE_JOB_USER:-}"
+  ORACLE_PASSWORD: "${ORACLE_JOB_PASSWORD:-}"
+  ORACLE_DSN: "${ORACLE_DSN:-}"
+  ORACLE_CONFIG_DIR: "${ORACLE_CONFIG_DIR:-}"
+  ORACLE_WALLET_LOCATION: "${ORACLE_WALLET_LOCATION:-}"
+  ORACLE_WALLET_PASSWORD: "${ORACLE_WALLET_PASSWORD:-}"
+  ORACLE_POOL_MAX: "2"
+  VIDHOOR_REDIS_BROKER_URL: "${VIDHOOR_REDIS_BROKER_URL:-}"
+
+services:
+  backend:
+    environment:
+      VIDHOOR_STORAGE_BACKEND: oracle
+      ORACLE_POOL_MAX: "4"
+    networks: [default, coordination, broker, cache]
+  redis-cache:
+    image: redis:7.4.2-alpine
+    command: [redis-server, --aclfile, /run/secrets/users.acl, --maxmemory, 128mb, --maxmemory-policy, allkeys-lru, --save, ""]
+    volumes:
+      - "${VIDHOOR_REDIS_ACL_DIR:?Set VIDHOOR_REDIS_ACL_DIR}/cache.acl:/run/secrets/users.acl:ro"
+    networks: [cache]
+  redis-coordination:
+    image: redis:7.4.2-alpine
+    command: [redis-server, --aclfile, /run/secrets/users.acl, --maxmemory, 128mb, --maxmemory-policy, noeviction, --appendonly, "yes", --appendfsync, always]
+    volumes:
+      - "${VIDHOOR_REDIS_ACL_DIR:?Set VIDHOOR_REDIS_ACL_DIR}/coordination.acl:/run/secrets/users.acl:ro"
+      - coordination_data:/data
+    networks: [coordination]
+  redis-broker:
+    image: redis:7.4.2-alpine
+    command: [redis-server, --aclfile, /run/secrets/users.acl, --maxmemory, 128mb, --maxmemory-policy, noeviction, --appendonly, "yes"]
+    volumes:
+      - "${VIDHOOR_REDIS_ACL_DIR:?Set VIDHOOR_REDIS_ACL_DIR}/broker.acl:/run/secrets/users.acl:ro"
+      - broker_data:/data
+    networks: [broker]
+  worker-light:
+    image: vidhoor-backend:local
+    environment: *inventory-runtime
+    command: [celery, -A, worker_entry:app, worker, --queues=vidhoor.light, --loglevel=WARNING]
+    restart: unless-stopped
+    volumes:
+      - ../public_legal:/app/public_legal:ro
+      - ../wallet:/app/wallet:ro
+    networks: [default, broker]
+  outbox:
+    image: vidhoor-backend:local
+    environment: *inventory-runtime
+    command: [python, -m, workers, --dispatch, --watch]
+    restart: unless-stopped
+    volumes:
+      - ../wallet:/app/wallet:ro
+    networks: [default, broker]
+
+networks:
+  cache:
+    internal: true
+  coordination:
+    internal: true
+  broker:
+    internal: true
+
+volumes:
+  coordination_data:
+  broker_data:

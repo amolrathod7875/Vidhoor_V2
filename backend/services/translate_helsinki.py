@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import re
 import logging
+from unicodedata import decimal
 import os
 from typing import Any
 
@@ -23,6 +25,14 @@ _model_cache: dict[str, tuple[MarianTokenizer, MarianMTModel]] = {}
 def _has_meaningful_devanagari(text: str, minimum_chars: int = 8) -> bool:
     devanagari_count = sum(1 for char in text if "\u0900" <= char <= "\u097F")
     return devanagari_count >= minimum_chars
+
+
+def preserves_numeric_fields(source: str, translation: str) -> bool:
+    """Compare ordered digit groups while allowing a translation's digit script."""
+    def numbers(text: str) -> list[str]:
+        return ["".join(str(decimal(char)) for char in digits) for digits in re.findall(r"\d+", text)]
+
+    return numbers(source) == numbers(translation)
 
 
 def translate_via_llm(text: str, llm_engine: Any) -> str:

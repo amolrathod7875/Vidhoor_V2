@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from pathlib import Path
 import sys
 
@@ -28,3 +30,5 @@ def test_sanitize_enhanced_prompt_falls_back_to_raw_prompt_when_empty() -> None:
     result = LLMEngine._sanitize_enhanced_prompt("   ", raw_prompt)
 
     assert result == raw_prompt
+
+pytestmark = pytest.mark.usefixtures("synthetic_admission")

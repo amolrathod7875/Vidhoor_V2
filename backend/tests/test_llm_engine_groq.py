@@ -34,6 +34,8 @@ def test_initializes_with_primary_model() -> None:
             kwargs = mock_cls.call_args.kwargs
             assert kwargs["api_key"] == "test-key"
             assert kwargs["model"] == "openai/gpt-oss-120b"
+            assert kwargs["max_retries"] == 0
+            assert kwargs["max_tokens"] == 4096
             assert engine._primary_model == "openai/gpt-oss-120b"
 
 
@@ -134,3 +136,6 @@ def test_generate_follow_up_questions_returns_list_on_failure() -> None:
             engine = LLMEngine()
             follow_ups = engine.generate_follow_up_questions("q", "a")
             assert follow_ups == []
+
+
+pytestmark = pytest.mark.usefixtures("synthetic_admission")

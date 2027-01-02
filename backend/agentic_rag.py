@@ -171,6 +171,11 @@ class AgenticRagRunner:
             request=request,
         )
 
+        return self._answer_with_retrieval(masked_query, retrieval, router_used)
+
+    def _answer_with_retrieval(
+        self, masked_query: str, retrieval: dict[str, Any], router_used: bool,
+    ) -> AgenticRagResult:
         if retrieval["insufficient"]:
             return AgenticRagResult(
                 response=INSUFFICIENT_EVIDENCE,
@@ -198,6 +203,11 @@ class AgenticRagRunner:
         overall_confidence: float | None,
     ) -> AgenticRagResult:
         if not context_blocks or not citations:
+            return AgenticRagResult(response=INSUFFICIENT_EVIDENCE)
+        if any(
+            not any(self._helpers.citation_matches_requested_references(citation, [ref]) for citation in citations)
+            for ref in requested_refs
+        ):
             return AgenticRagResult(response=INSUFFICIENT_EVIDENCE)
         try:
             decision = self._judge(

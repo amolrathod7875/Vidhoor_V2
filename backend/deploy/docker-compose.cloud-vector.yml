@@ -1,0 +1,9 @@
+services:
+  backend:
+    depends_on: !reset []
+    environment:
+      QDRANT_URL: "${QDRANT_URL:?Set the approved HTTPS Qdrant endpoint}"
+      QDRANT_API_KEY: "${QDRANT_API_KEY:?Set the scoped Qdrant API key}"
+      QDRANT_COLLECTION: "${QDRANT_COLLECTION:-vidhoor_legal_v2}"
+  qdrant:
+    profiles: [local-vector]

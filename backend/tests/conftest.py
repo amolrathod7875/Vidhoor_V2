@@ -155,3 +155,15 @@ def app_client(monkeypatch, sqlite_repo, provider_stubs, qdrant_stub, firebase_v
     options = {"loop_factory": _InProcessEventLoop} if sys.platform == "win32" else {}
     with TestClient(main.app, backend_options=options) as client:
         yield client
+
+
+@pytest.fixture
+def synthetic_admission(monkeypatch):
+    """Allow stub inference only in tests that explicitly request this fixture."""
+    from unittest.mock import Mock
+    from services import llm_gateway
+
+    admission = Mock()
+    monkeypatch.setattr(llm_gateway, "groq_admission", lambda: admission)
+    monkeypatch.setenv("GROQ_COMPLETION_TOKEN_BUDGET", "4096")
+    return admission

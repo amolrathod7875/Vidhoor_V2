@@ -141,7 +141,11 @@ def _derive_follow_ups_from_history(
     return cleaned[:5]
 
 
-class SQLiteChatHistoryRepository:
+from services.draft_revisions import capture_revision, read_revision
+from services.job_repository import JobRepository
+
+
+class SQLiteChatHistoryRepository(JobRepository):
     """SQLite-backed repository mirroring OracleChatHistoryRepository for local use."""
 
     def __init__(self, db_path: str | Path | None = None) -> None:
@@ -235,6 +239,7 @@ class SQLiteChatHistoryRepository:
                 title TEXT,
                 draft_content TEXT NOT NULL,
                 draft_meta_json TEXT,
+                revision_id TEXT,
                 delivery_status TEXT DEFAULT 'generated' NOT NULL,
                 last_delivery_error TEXT,
                 emailed_at TEXT,
@@ -243,6 +248,32 @@ class SQLiteChatHistoryRepository:
             )""",
             """CREATE INDEX IF NOT EXISTS idx_vidhoor_user_drafts_user
                 ON vidhoor_user_drafts(user_id, created_at)""",
+            """CREATE TABLE IF NOT EXISTS vidhoor_draft_revisions (
+                revision_id TEXT PRIMARY KEY,
+                draft_id TEXT NOT NULL REFERENCES vidhoor_user_drafts(draft_id),
+                user_id TEXT NOT NULL,
+                title TEXT,
+                draft_content TEXT NOT NULL,
+                created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) NOT NULL
+            )""",
+            """CREATE INDEX IF NOT EXISTS vidhoor_draft_revision_owner
+                ON vidhoor_draft_revisions(user_id, draft_id)""",
+            """CREATE TABLE IF NOT EXISTS vidhoor_jobs (
+                job_id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                state TEXT NOT NULL,
+                deadline INTEGER NOT NULL,
+                lease_token TEXT,
+                lease_until INTEGER,
+                document_count INTEGER,
+                UNIQUE(owner_id, request_id)
+            )""",
+            """CREATE TABLE IF NOT EXISTS vidhoor_job_outbox (
+                job_id TEXT PRIMARY KEY REFERENCES vidhoor_jobs(job_id),
+                publish_after INTEGER NOT NULL
+            )""",
+            """CREATE INDEX IF NOT EXISTS vidhoor_job_outbox_due ON vidhoor_job_outbox(publish_after)""",
             """CREATE TABLE IF NOT EXISTS vidhoor_share_snapshots (
                 token_hash TEXT PRIMARY KEY,
                 owner_id TEXT NOT NULL,
@@ -280,6 +311,10 @@ class SQLiteChatHistoryRepository:
                     cursor.execute(statement)
                 except sqlite3.OperationalError:
                     pass
+
+            cursor.execute("PRAGMA table_info(vidhoor_user_drafts)")
+            if "revision_id" not in {column["name"] for column in cursor.fetchall()}:
+                cursor.execute("ALTER TABLE vidhoor_user_drafts ADD COLUMN revision_id TEXT")
 
     def save_chat_turn(
         self,
@@ -467,6 +502,19 @@ class SQLiteChatHistoryRepository:
                 (session_id, user_id),
             )
             return cursor.rowcount == 1
+
+    def recent_user_messages(self, user_id: str, session_id: str, limit: int) -> list[str]:
+        """Return the newest owned user messages, newest first."""
+        with self._read_cursor() as cursor:
+            cursor.execute(
+                """SELECT msg.content FROM vidhoor_chat_messages msg
+                   JOIN vidhoor_chat_sessions sess ON sess.session_id = msg.session_id
+                   WHERE sess.user_id = :owner AND msg.user_id = :owner
+                     AND sess.session_id = :session AND msg.role = 'user'
+                   ORDER BY msg.created_at DESC, msg.message_id DESC LIMIT :limit""",
+                {"owner": user_id, "session": session_id, "limit": limit},
+            )
+            return [str(row[0]) for row in cursor.fetchall()]
 
     def get_session_messages(self, user_id: str, session_id: str) -> list[dict[str, Any]]:
         with self._read_cursor() as cursor:
@@ -665,6 +713,12 @@ class SQLiteChatHistoryRepository:
                 ),
             )
 
+            capture_revision(cursor, user_id, draft_id)
+
+    def get_draft_revision(self, user_id: str, draft_id: str, revision_id: str) -> dict | None:
+        with self._read_cursor() as cursor:
+            return read_revision(cursor, user_id, draft_id, revision_id)
+
     def list_user_drafts(
         self,
         user_id: str,
@@ -711,7 +765,7 @@ class SQLiteChatHistoryRepository:
                 """
                 SELECT draft_id, user_id, email_id, session_id, application_type,
                        title, draft_content, draft_meta_json, delivery_status,
-                       last_delivery_error, emailed_at, created_at, updated_at
+                       last_delivery_error, emailed_at, created_at, updated_at, revision_id
                 FROM vidhoor_user_drafts
                 WHERE user_id = ? AND draft_id = ?
                 """,
@@ -722,6 +776,7 @@ class SQLiteChatHistoryRepository:
                 return None
             return {
                 "draft_id": str(row["draft_id"]),
+                "revision_id": row["revision_id"],
                 "user_id": str(row["user_id"]),
                 "email_id": str(row["email_id"] or ""),
                 "session_id": str(row["session_id"] or ""),
@@ -753,12 +808,17 @@ class SQLiteChatHistoryRepository:
             params["draft_content"] = str(draft_content)
         if len(updates) == 1:
             return False
+        updates.extend(["delivery_status = 'generated'", "last_delivery_error = NULL", "emailed_at = NULL"])
         with self._transaction() as cursor:
+            capture_revision(cursor, user_id, draft_id, missing_only=True)
             cursor.execute(
                 f"UPDATE vidhoor_user_drafts SET {', '.join(updates)} WHERE user_id = :user_id AND draft_id = :draft_id",
                 params,
             )
-            return cursor.rowcount > 0
+            if cursor.rowcount != 1:
+                return False
+            capture_revision(cursor, user_id, draft_id)
+            return True
 
     def mark_draft_delivery(
         self,
@@ -767,6 +827,8 @@ class SQLiteChatHistoryRepository:
         delivery_status: str,
         last_delivery_error: str | None = None,
         emailed_at: bool = False,
+        *,
+        revision_id: str | None = None,
     ) -> bool:
         updates = [
             "delivery_status = :delivery_status",
@@ -781,9 +843,13 @@ class SQLiteChatHistoryRepository:
             "delivery_status": delivery_status,
             "last_delivery_error": (last_delivery_error or "")[:900],
         }
+        revision_guard = ""
+        if revision_id is not None:
+            revision_guard = " AND revision_id = :revision_id"
+            params["revision_id"] = revision_id
         with self._transaction() as cursor:
             cursor.execute(
-                f"UPDATE vidhoor_user_drafts SET {', '.join(updates)} WHERE user_id = :user_id AND draft_id = :draft_id",
+                f"UPDATE vidhoor_user_drafts SET {', '.join(updates)} WHERE user_id = :user_id AND draft_id = :draft_id{revision_guard}",
                 params,
             )
             return cursor.rowcount > 0

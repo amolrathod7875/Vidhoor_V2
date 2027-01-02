@@ -18,6 +18,7 @@ from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 
 from services.egress_policy import guard_chat_model
+from services.llm_gateway import QuotaExceeded, QuotaUnavailable, completion_limit
 
 try:
     from dotenv import load_dotenv
@@ -72,6 +73,7 @@ class LLMEngine:
 			)
 
 		self._api_key = api_key
+		self._completion_budget = completion_limit() if os.getenv("GROQ_COMPLETION_TOKEN_BUDGET") else 0
 		self._api_base = (
 			os.environ.get("GROQ_API_BASE")
 			or os.environ.get("GROQ_API_URL")
@@ -262,7 +264,7 @@ class LLMEngine:
 			"api_key": self._api_key,
 			"model": model_name,
 			"temperature": float(os.environ.get("GROQ_TEMPERATURE", "0.2")),
-			"max_retries": int(os.environ.get("GROQ_MAX_RETRIES", "2")),
+			"max_retries": 0,
 			"timeout": int(os.environ.get("GROQ_REQUEST_TIMEOUT", "60")),
 		}
 
@@ -283,12 +285,16 @@ class LLMEngine:
 			except (ValueError, TypeError):
 				pass
 
+		if self._completion_budget:
+			kwargs["max_tokens"] = self._completion_budget
 		return ChatGroq(**kwargs)
 
 	def _model_runnable(self, model_name: str):
 		with self._models_lock:
 			if model_name not in self._models:
-				self._models[model_name] = guard_chat_model(self._create_llm(model_name))
+				self._models[model_name] = guard_chat_model(
+					self._create_llm(model_name), completion_budget=self._completion_budget,
+				)
 			return self._models[model_name]
 
 	def _invoke_noncritical(self, prompt: ChatPromptTemplate, payload: dict[str, Any]) -> str:
@@ -302,6 +308,8 @@ class LLMEngine:
 			try:
 				return (prompt | model | StrOutputParser()).invoke(payload)
 			except Exception as exc:
+				if isinstance(exc, (QuotaExceeded, QuotaUnavailable)):
+					raise
 				message = str(exc).lower()
 				if (
 					"model_not_found" in message or "does not exist" in message

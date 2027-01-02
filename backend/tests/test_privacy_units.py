@@ -199,7 +199,7 @@ def test_temporary_mode_blocks_every_destination_except_the_llm(monkeypatch):
     )
 
 
-def test_every_llm_call_is_scrubbed_at_the_model_boundary(monkeypatch):
+def test_every_llm_call_is_scrubbed_at_the_model_boundary(monkeypatch, synthetic_admission):
     from langchain_core.runnables import RunnableLambda
     from llm_engine import LLMEngine
 

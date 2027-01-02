@@ -1,6 +1,6 @@
 # Vidhoor 2.0 progress
 
-**Baseline** 1ce5dc6 on main, plus uncommitted work. **Runtime** Existing Windows vidhoor environment. **Target** 7 January 2027 synthetic interview demo.
+**Baseline** 68aa203 on main, plus the architecture work below. **Runtime** Existing Windows vidhoor environment. **Target** 7 January 2027 synthetic interview demo.
 
 | Milestone | Status |
 | --- | --- |
@@ -33,5 +33,31 @@
 
 - Release gates still require a qualified legal baseline, owner review of tracked artifact provenance and possible prior exposure, and a name/address recall threshold. Never use real client files while these gates are open.
 - Verify Oracle transactions, TLS and restore against an authorized disposable ADB target. Provision or connect only after confirming approved quotas, regions, credentials, and processor terms for Firebase, Groq and Qdrant. No live service was used in these tests.
-- The next infrastructure step is the isolated Redis roles and shared admission control, followed by WAG and memory in the master plan order. Redis, Celery, LiteLLM and MLflow are absent in vidhoor, and the local Docker daemon is unavailable. The synthetic interview API workflow passed through authenticated chat, draft generation and export, sharing, cross-user denial and session deletion. A live browser walkthrough and real provider validation remain pending.
+- The next infrastructure step was isolated Redis and shared admission control. Its offline implementation and outstanding runtime checks are listed below. Redis, Celery, LiteLLM and MLflow are absent in vidhoor, and the local Docker daemon is unavailable. The synthetic interview API workflow passed through authenticated chat, draft generation and export, sharing, cross-user denial and session deletion. A live browser walkthrough and real provider validation remain pending.
 - Verification used the existing environment and made no live provider calls or deployments. The current review is self-verification against the existing audit.
+
+## Architecture work after 68aa203
+
+- Oracle chat schema now uses versioned SQL and a checksum ledger. Startup uses read-only version verification. Apply pending DDL separately as the approved schema owner with python -m scripts.migrate_oracle --apply from backend. Existing tables are adopted through narrowly allowed Oracle duplicate codes and a baseline column check. Runtime can set ORACLE_SCHEMA when using a separate granted account. Remote checks are pending.
+- Cloud Qdrant now verifies a nonempty BGE-M3 collection with named float32 dense and sparse vectors and cosine distance before enabling it. No cloud calls were made. Datastore and Qdrant regression selection passed **36 tests, 2 live tests deselected**.
+- Isolated Redis roles, shared Groq quota admission and Celery inventory outbox are implemented with offline adapters. Approved Groq budgets and a coordination Redis endpoint are required for live inference. SDK automatic retries are disabled so fallback calls reserve independently. Compose overlay and pinned worker dependencies are declared. The Docker daemon and live Redis/Celery verification remain unavailable.
+- Bounded draft context reads the current owner's recent user messages only and masks complete messages with the same request vault. Assistant-generated assertions are excluded from the factual background.
+
+- Worker wiring uses an Oracle-backed outbox in deployment and opaque job IDs only. Disposable SQLite and mocked Celery exercised publish failure, redelivery, expiry, and lease takeover. The implemented job inventories the approved public corpus. Heavy queues, public job endpoints, and SSE are pending.
+- Explicit multi-reference legal requests abstain before judging when accepted evidence misses a reference. The optional stateless LangGraph adapter runs the same existing router, retriever, and judge, including on the real route with synthetic responses. Linear remains the default. Persistent Oracle checkpoints and resumable agent tools are pending.
+- WAG has fixed-vocabulary DDGS discovery and a bounded Crawl4AI result adapter. They are not wired into live chat. Use requires authorized domains, an isolated crawler with outbound policy, and dependency/runtime and legal quality verification.
+- Draft creation and edits capture immutable owner-scoped revisions atomically. Export accepts an owned revision ID, and email approval binds the current revision. OCR now compares ordered numeric fields across decimal scripts. Public corpus listing reads the approved manifest once per listing.
+- Offline evaluation reports carry a frozen case-manifest hash. The comparison gate rejects missing cases and per-case evidence regressions. The current replay is synthetic and does not establish legal accuracy or production latency.
+
+### Architecture verification
+
+- Final checkout canonical suite passed **414**, with **6 live tests deselected**, including the extra Oracle checkout and real LangGraph route cases. An earlier **98-file fresh export passed 406**, with **6 deselected** and no bytecode artifacts.
+- Redis, gateway, and durable worker contracts were tested with fake transports and disposable SQLite. The merged Compose configuration with isolated Redis roles, Celery worker/outbox, and optional cloud Qdrant parsed offline. Docker service startup and Redis Lua execution remain unverified.
+- Reference and candidate replays each passed **4/4**. Their frozen case comparison reported **zero failing cases**. The frontend was unchanged. The last verified frontend result remains 6 tests, a successful type check and production build.
+
+### Next eligible work and release gates
+
+- Validate migrations and runtime grants against an authorized disposable ADB target, including session reset, scoped access, and restore. Verify cloud collection contents and cutover against the approved Qdrant account. Runtime Oracle now refuses an unmigrated schema.
+- Verify Redis ACLs, quota accounting against actual approved limits, Redis persistence and broker recovery, then expand the worker from public inventory to durable heavy workflows. Redis, Celery, DDGS and Crawl4AI were not installed in vidhoor during this pass. Docker remains unavailable. Live Groq inference now requires explicit free-tier authorization, Redis coordination, and an approved completion budget.
+- Keep live WAG and durable LangGraph checkpointing gated until their runtime boundaries are validated. A qualified VidhoorBench corpus, real multilingual/legal accuracy runs, and MLflow/LiteLLM integration remain pending.
+- No dependencies installed, external services called, or changes staged, committed, pushed or deployed. No production verification claimed.

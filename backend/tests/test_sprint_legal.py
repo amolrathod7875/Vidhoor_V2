@@ -26,7 +26,7 @@ def test_chat_distinguishes_empty_search_from_outage(app_client, provider_stubs,
     provider_stubs.groq.generate_legal_response.assert_not_called()
 
 
-@pytest.mark.parametrize("use_agentic", ["true", "false"])
+@pytest.mark.parametrize(("use_agentic", "workflow"), [("true", "linear"), ("false", "linear"), ("true", "langgraph")])
 @pytest.mark.parametrize(
     "judge_output,expected",
     [
@@ -40,13 +40,14 @@ def test_chat_distinguishes_empty_search_from_outage(app_client, provider_stubs,
     ],
 )
 def test_grounded_route_passes_real_judge_schema(
-    app_client, provider_stubs, qdrant_stub, monkeypatch, judge_output, expected, use_agentic
+    app_client, provider_stubs, qdrant_stub, monkeypatch, judge_output, expected, use_agentic, workflow
 ):
     import main
     from langchain_core.runnables import RunnableLambda
     from llm_engine import LLMEngine
 
     monkeypatch.setenv("ENABLE_AGENTIC_RAG", use_agentic)
+    monkeypatch.setenv("VIDHOOR_LEGAL_WORKFLOW", workflow)
     monkeypatch.setenv("AGENTIC_RAG_USE_ROUTER_LLM", "false")
     monkeypatch.setenv("ENABLE_INDIAN_KANOON_LINKS", "false")
     monkeypatch.setattr(main, "rerank_candidates", lambda *, query, candidates: candidates)
@@ -96,7 +97,7 @@ def test_hybrid_failure_does_not_look_like_no_results(monkeypatch):
         manager.retrieve_context_with_metadata("Synthetic query")
 
 
-def test_critical_chains_stay_on_original_model_after_general_switch(monkeypatch):
+def test_critical_chains_stay_on_original_model_after_general_switch(monkeypatch, synthetic_admission):
     from llm_engine import LEGAL_MODEL, LLMEngine
     from langchain_core.runnables import RunnableLambda
 

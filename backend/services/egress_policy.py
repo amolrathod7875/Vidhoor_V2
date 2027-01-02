@@ -71,16 +71,21 @@ def scrub(text: str) -> str:
     return text
 
 
-def guard_chat_model(model: Any) -> Any:
+def guard_chat_model(model: Any, *, completion_budget: int | None = None) -> Any:
     """Check policy and scrub every message immediately before the provider call."""
     from langchain_core.runnables import RunnableLambda
+    from langchain_core.runnables.base import coerce_to_runnable
+    from services.llm_gateway import invoke_groq
 
-    def outbound(prompt: Any) -> list[Any]:
+    client = coerce_to_runnable(model)
+
+    def outbound(prompt: Any, config) -> Any:
         require(Destination.LLM, DataClass.MASKED_CHAT)
         messages = prompt.to_messages()
-        return [message.copy(update={"content": scrub(str(message.content))}) for message in messages]
+        cleaned = [message.copy(update={"content": scrub(str(message.content))}) for message in messages]
+        return invoke_groq(client, cleaned, config=config, budget=completion_budget)
 
-    return RunnableLambda(outbound) | model
+    return RunnableLambda(outbound)
 
 
 _ACTS = {

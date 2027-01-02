@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -123,6 +124,8 @@ def run_replay(path: Path, output: Path | None = None) -> int:
     fixture = json.loads(path.read_text(encoding="utf-8"))
     report = evaluate(fixture["cases"], lambda case: fixture["responses"][case["id"]])
     report["dataset"] = fixture["dataset"]
+    canonical_cases = json.dumps(fixture["cases"], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    report["cases_sha256"] = sha256(canonical_cases.encode()).hexdigest()
     rendered = json.dumps(report, ensure_ascii=False, indent=2)
     if output is None:
         print(rendered)
