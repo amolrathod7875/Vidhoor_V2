@@ -47,11 +47,6 @@ def test_fir_fixture_pdf_routes_through_provider_stubs(app_client, synthetic_fir
     provider_stubs.groq.generate_general_response.assert_called_once()
 
 
-class _UnverifiedEmailPersisted(Exception):
-    pass
-
-
-@pytest.mark.xfail(strict=True, raises=_UnverifiedEmailPersisted, reason="Open Phase 0A finding: verified identity trusts a client email header when the claim is absent")
 def test_verified_identity_ignores_client_email(app_client, synthetic_users, sqlite_repo, monkeypatch):
     synthetic_users["alice-token"].pop("email")
     from unittest.mock import Mock
@@ -67,6 +62,4 @@ def test_verified_identity_ignores_client_email(app_client, synthetic_users, sql
         pytest.fail(f"Fixture route returned HTTP {response.status_code}")
     save_feedback.assert_called_once()
     stored_email = save_feedback.call_args.kwargs["user_email"]
-    if stored_email == "unverified@example.invalid":
-        raise _UnverifiedEmailPersisted("Client-supplied email was persisted without a verified claim")
     assert stored_email is None

@@ -58,35 +58,23 @@ def test_canonical_act_mapping(raw: str, expected: str) -> None:
     assert result == expected
 
 
-def test_extract_inline_field_final_answer() -> None:
+def test_parse_judge_output_accepts_fenced_json_answer() -> None:
     runner = _make_runner()
-    raw = (
-        '{"status":"sufficient","final_answer":"## What you can do\\n- '
-        "File a complaint under BNS Section 64"  # Example legal instruction
-        '"}'
-    )
-    extracted = runner._extract_inline_field(raw, "final_answer")
-    _log_case(
-        "inline_final_answer",
-        {"input": raw, "output": extracted},
-    )
-    assert extracted is not None
-    assert "BNS Section 64" in extracted
-
-
-def test_parse_judge_output_non_json_fallback() -> None:
-    runner = _make_runner()
-    raw = (
-        "status: sufficient; final_answer: ## What you can do\n"
-        "- Report the offence under BNS Section 64"
-    )
+    raw = "```json\n" + json.dumps({
+        "status": "sufficient",
+        "final_answer": "## Synthetic answer\n- Refer to BNS Section 64",
+    }) + "\n```"
     decision = runner._parse_judge_output(raw)
-    _log_case(
-        "judge_non_json",
-        {"input": raw, "status": decision.status, "final_answer": decision.final_answer},
-    )
     assert decision.status == "sufficient"
     assert decision.final_answer and "BNS Section 64" in decision.final_answer
+
+
+def test_parse_judge_output_rejects_non_json_answer() -> None:
+    runner = _make_runner()
+    raw = "status: sufficient; final_answer: Refer to BNS Section 64"
+    decision = runner._parse_judge_output(raw)
+    assert decision.status == "invalid"
+    assert decision.final_answer is None
 
 
 def test_parse_router_output_invalid_json_fallback() -> None:
@@ -121,18 +109,13 @@ def test_safe_parse_json_embedded_block() -> None:
     assert parsed.get("clarifying_question") == "Which Act?"
 
 
-def test_extract_non_json_fields_clarifying_question() -> None:
+def test_parse_judge_output_accepts_structured_clarifying_question() -> None:
     runner = _make_runner()
-    raw = (
-        '"status":"insufficient","clarifying_question":"Please specify the Act and section"'
-    )
-    decision = runner._extract_non_json_fields(raw)
-    _log_case(
-        "extract_non_json_clarify",
-        {"input": raw, "status": decision.status, "clarify": decision.clarifying_question},
+    decision = runner._parse_judge_output(
+        '{"status":"insufficient","clarifying_question":"Please specify the Act and section"}'
     )
     assert decision.status == "insufficient"
-    assert decision.clarifying_question
+    assert decision.clarifying_question == "Please specify the Act and section"
 
 
 def _make_citation(
@@ -199,11 +182,8 @@ def test_should_clarify_enhanced_prompt_bns_section_64_returns_false() -> None:
     assert runner._should_clarify_general_query(query, [], []) is False
 
 
-def test_run_uses_direct_fallback_when_retrieval_is_insufficient() -> None:
+def test_run_abstains_when_retrieval_is_insufficient() -> None:
     runner = _make_runner()
-    runner._llm_engine = SimpleNamespace(
-        generate_general_response=lambda query: "General fallback answer",
-    )
     runner._route = lambda masked_query: (RouterDecision(act_filters=[None], expansions=[]), False)
     runner._retrieve = lambda **kwargs: {
         "insufficient": True,
@@ -219,5 +199,7 @@ def test_run_uses_direct_fallback_when_retrieval_is_insufficient() -> None:
         masked_document_context="",
     )
 
-    assert result.response == "General fallback answer"
-    assert result.clarifying_question is None
+    assert result.legal_status == "insufficient_evidence"
+    assert "could not verify" in result.response
+    assert result.citations == []
+    assert result.clarifying_question == "Please clarify"

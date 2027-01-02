@@ -38,9 +38,9 @@ def translate_via_llm(text: str, llm_engine: Any) -> str:
         f"{text}"
     )
     try:
-        return llm_engine.generate_general_response(prompt)
+        return llm_engine.generate_general_response(prompt, critical=True)
     except Exception as exc:
-        logger.warning("LLM translation failed, returning original text: %s", exc)
+        logger.warning("LLM translation unavailable (%s)", type(exc).__name__)
         return text
 
 

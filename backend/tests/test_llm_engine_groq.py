@@ -34,7 +34,7 @@ def test_initializes_with_primary_model() -> None:
             kwargs = mock_cls.call_args.kwargs
             assert kwargs["api_key"] == "test-key"
             assert kwargs["model"] == "openai/gpt-oss-120b"
-            assert engine._active_model == "openai/gpt-oss-120b"
+            assert engine._primary_model == "openai/gpt-oss-120b"
 
 
 def test_build_model_candidates_uses_fallback_env() -> None:

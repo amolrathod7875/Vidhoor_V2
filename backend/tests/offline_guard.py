@@ -22,7 +22,7 @@ _records: list[tuple[int, str]] = []
 _acknowledged: set[int] = set()
 _workspace: tempfile.TemporaryDirectory | None = None
 _runtime = Path(sys.prefix).resolve()
-_protected = tuple(ROOT / path for path in ("backend/data", "backend/feedback", "backend/chroma", "backend/tests/test_logs"))
+_protected = tuple(ROOT / path for path in ("backend/data", "backend/private_data", "backend/feedback", "backend/chroma", "backend/tests/test_logs"))
 
 
 class OfflineViolation(RuntimeError):
@@ -82,7 +82,8 @@ def _check_file(target, *, writing=False):
         if (
             name == ".env" or (name.startswith(".env.") and name != ".env.example")
             or parts & {"wallet", ".aws", ".oci", ".ssh", ".azure"}
-            or name in {"application_default_credentials.json", "credentials.json"}
+            or name in {"application_default_credentials.json", "credentials.json", "tnsnames.ora", "sqlnet.ora"}
+            or (name.endswith(".json") and "service-account" in name.replace("_", "-"))
             or "firebase-adminsdk" in name
             or path.suffix.casefold() in {".sso", ".p12", ".jks", ".pem", ".key"}
             or name.endswith((".db", ".sqlite", ".sqlite3", ".db-wal", ".db-shm", ".db-journal"))

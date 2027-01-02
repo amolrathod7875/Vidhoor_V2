@@ -4,12 +4,15 @@ import logging
 import os
 import tempfile
 import time
+from unicodedata import category
 from importlib import import_module
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import requests
+
+from services.egress_policy import DataClass, Destination, is_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -19,14 +22,28 @@ DEFAULT_OCR_ENGINE = 3
 DEFAULT_TIMEOUT_SECONDS = 120
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_RETRY_DELAY_SECONDS = 2
+MAX_UPLOAD_PAGES = 50
+
+_SIGNATURES: dict[str, tuple[bytes, ...]] = {
+    ".pdf": (b"%PDF-",),
+    ".png": (b"\x89PNG\r\n\x1a\n",),
+    ".jpg": (b"\xff\xd8\xff",),
+    ".jpeg": (b"\xff\xd8\xff",),
+    ".webp": (b"RIFF",),
+    ".tiff": (b"II*\x00", b"MM\x00*"),
+    ".bmp": (b"BM",),
+}
+
+
+class DocumentUnreadable(ValueError):
+    """The upload cannot be processed. The message is safe to show to the user."""
 
 
 class VisionOCRService:
     """OCR.space service for images and scanned PDFs."""
 
     def __init__(self) -> None:
-        api_key = os.environ.get("OCR_SPACE_API_KEY", "").strip()
-        self.api_key = api_key or "helloworld"
+        self.api_key = os.environ.get("OCR_SPACE_API_KEY", "").strip()
         self.endpoint = os.environ.get("OCR_SPACE_ENDPOINT", DEFAULT_OCR_SPACE_ENDPOINT).strip() or DEFAULT_OCR_SPACE_ENDPOINT
         self.language = os.environ.get("OCR_SPACE_LANGUAGE", DEFAULT_LANGUAGE).strip() or DEFAULT_LANGUAGE
 
@@ -61,6 +78,10 @@ class VisionOCRService:
         file_opener,
         filename: str,
     ) -> dict[str, Any]:
+        if not self.api_key:
+            raise RuntimeError("OCR_SPACE_API_KEY is not configured")
+        if not self.endpoint.startswith("https://"):
+            raise RuntimeError("The OCR endpoint must use HTTPS")
         attempts = max(1, int(self.max_retries))
         last_error: Exception | None = None
 
@@ -93,6 +114,7 @@ class VisionOCRService:
                             data=data,
                             files=files,
                             timeout=self.timeout_seconds,
+                            allow_redirects=False,
                         )
                 except requests.RequestException as exc:
                     last_error = exc
@@ -104,7 +126,7 @@ class VisionOCRService:
                     break
 
                 if response.status_code != 200:
-                    message = f"OCR.space request failed with status {response.status_code}: {response.text}"
+                    message = f"OCR.space request failed with status {response.status_code}"
                     if response.status_code >= 500 and attempt < attempts:
                         time.sleep(self.retry_delay_seconds)
                         continue
@@ -156,17 +178,19 @@ class VisionOCRService:
         raise RuntimeError(f"OCR.space request failed after retries: {last_error}")
 
     @staticmethod
-    def _looks_like_garbage(text: str, min_words: int = 5, max_noise_ratio: float = 0.55) -> bool:
-        if not text or not text.strip():
+    def _looks_like_garbage(text: str, max_noise_ratio: float = 0.55) -> bool:
+        # Whitespace and combining marks are ordinary text, including Devanagari.
+        characters = [char for char in text if not char.isspace()]
+        if not any(char.isalnum() for char in characters):
             return True
+        noise = sum(not (char.isalnum() or category(char).startswith("M")) for char in characters)
+        return noise / len(characters) > max_noise_ratio
 
-        words = text.split()
-        if len(words) < min_words:
-            return True
-
-        alnum_count = sum(1 for char in text if char.isalnum())
-        noise_ratio = 1.0 - (alnum_count / max(len(text), 1))
-        return noise_ratio > max_noise_ratio
+    @staticmethod
+    def _require_complete_pages(pages: list[dict[str, Any]], expected: int) -> None:
+        numbers = [row["page"] for row in pages]
+        if numbers != list(range(1, expected + 1)):
+            raise DocumentUnreadable("OCR did not return every page in order. Retry with a readable text-based PDF.")
 
     @staticmethod
     def _parse_pages(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -180,12 +204,7 @@ class VisionOCRService:
 
             if exit_code is not None and str(exit_code) != "0" and str(exit_code) != "":
                 if not text:
-                    logger.warning(
-                        "OCR page %d returned non-zero exit code %s: %s",
-                        page_index,
-                        exit_code,
-                        error_message or "no detail",
-                    )
+                    logger.warning("OCR did not return readable text for page %d", page_index)
 
             if not text:
                 continue
@@ -272,26 +291,56 @@ class VisionOCRService:
 
         return pages
 
-    def extract_pages_from_bytes(self, filename: str, file_bytes: bytes) -> list[dict[str, Any]]:
-        """Extract OCR text page-wise from uploaded image/PDF bytes."""
+    def extract_pages_from_bytes(
+        self, filename: str, file_bytes: bytes, *, temporary: bool = False
+    ) -> list[dict[str, Any]]:
+        """Read a private upload locally, using external OCR only when policy approves it."""
         extension = Path(filename).suffix.lower()
-
-        if extension not in {".png", ".jpg", ".jpeg", ".webp", ".tiff", ".bmp", ".pdf"}:
-            raise ValueError("Unsupported file type. Upload PDF, PNG, JPG, JPEG, WEBP, TIFF, or BMP.")
+        if extension not in _SIGNATURES:
+            raise DocumentUnreadable("Unsupported file type. Upload PDF, PNG, JPG, JPEG, WEBP, TIFF, or BMP.")
+        if not file_bytes.startswith(_SIGNATURES[extension]):
+            raise DocumentUnreadable("The file content does not match its type.")
 
         if extension == ".pdf":
-            temp_fd, temp_path = tempfile.mkstemp(suffix=".pdf")
-            os.close(temp_fd)
-            try:
-                with Path(temp_path).open("wb") as temp_file:
-                    temp_file.write(file_bytes)
-                return self.extract_pages(temp_path)
-            finally:
-                try:
-                    Path(temp_path).unlink(missing_ok=True)
-                except Exception:
-                    pass
+            pages = self._extract_local_text(file_bytes)
+            if pages and not any(self._looks_like_garbage(page["text"]) for page in pages):
+                return pages
 
-        payload = self._request_ocr_from_bytes(filename=filename, file_bytes=file_bytes)
-        return self._parse_pages(payload)
+        if not is_allowed(Destination.OCR, DataClass.CONFIDENTIAL, temporary=temporary):
+            raise DocumentUnreadable(
+                "This document needs OCR, which is not approved for private files. Upload a text-based PDF."
+            )
+        # The original filename can identify a person, so it is not sent.
+        safe_name = f"document{extension}"
+        if extension != ".pdf":
+            return self._parse_pages(self._request_ocr_from_bytes(filename=safe_name, file_bytes=file_bytes))
 
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / safe_name
+            path.write_bytes(file_bytes)
+            extracted = self.extract_pages(str(path))
+            self._require_complete_pages(extracted, len(pages))
+            return extracted
+
+    @staticmethod
+    def _extract_local_text(file_bytes: bytes) -> list[dict[str, Any]]:
+        """Return the text layer of every page. Scanned pages have empty text."""
+        from pypdf import PdfReader
+
+        try:
+            document = PdfReader(BytesIO(file_bytes))
+            if document.is_encrypted:
+                raise DocumentUnreadable("Upload a PDF without password protection.")
+            if not document.pages:
+                raise DocumentUnreadable("The PDF has no pages.")
+            if len(document.pages) > MAX_UPLOAD_PAGES:
+                raise DocumentUnreadable(f"The document exceeds the {MAX_UPLOAD_PAGES}-page limit.")
+            return [
+                {"page": number, "text": (page.extract_text() or "").strip()}
+                for number, page in enumerate(document.pages, start=1)
+            ]
+        except DocumentUnreadable:
+            raise
+        except Exception as exc:
+            # pypdf raises many unrelated types for malformed input.
+            raise DocumentUnreadable("The PDF could not be read.") from exc

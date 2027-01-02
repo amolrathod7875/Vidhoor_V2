@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 import re
 from datetime import datetime
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import logging
 
 import oracledb
+
+from chat_persistence import SessionOwnershipError
+from services.share_snapshots import Snapshot
 
 try:
 	oracledb.defaults.fetch_lobs = False
@@ -34,6 +39,11 @@ class OracleChatHistoryRepository:
 		self.config_dir = self._resolve_optional_path(os.environ.get("ORACLE_CONFIG_DIR"))
 		self.wallet_location = self._resolve_optional_path(os.environ.get("ORACLE_WALLET_LOCATION"))
 		self.wallet_password = os.environ.get("ORACLE_WALLET_PASSWORD")
+		self._pool_max = int(os.environ.get("ORACLE_POOL_MAX", "") or "0")
+		if self._pool_max < 0:
+			raise ValueError("ORACLE_POOL_MAX cannot be negative")
+		self._pool = None
+		self._pool_lock = Lock()
 
 		if not self.user or not self.password or not self.dsn:
 			raise EnvironmentError(
@@ -65,7 +75,18 @@ class OracleChatHistoryRepository:
 		if self.wallet_password:
 			connect_kwargs["wallet_password"] = self.wallet_password
 
-		return oracledb.connect(**connect_kwargs)
+		if not self._pool_max:
+			return oracledb.connect(**connect_kwargs)
+		with self._pool_lock:
+			if self._pool is None:
+				if not oracledb.is_thin_mode():
+					raise RuntimeError("Oracle connection pooling requires Thin mode")
+				self._pool = oracledb.create_pool(
+					**connect_kwargs, min=0, max=self._pool_max, increment=1,
+					getmode=oracledb.POOL_GETMODE_TIMEDWAIT, wait_timeout=3000,
+					tcp_connect_timeout=5, ssl_server_dn_match=True,
+				)
+		return self._pool.acquire()
 
 	def initialize_schema(self) -> None:
 		"""Create chat session/message tables when they do not already exist."""
@@ -145,6 +166,20 @@ class OracleChatHistoryRepository:
 			"""
 			CREATE INDEX idx_vidhoor_user_drafts_user
 			ON vidhoor_user_drafts(user_id, created_at)
+			""",
+			"""
+			CREATE TABLE vidhoor_share_snapshots (
+				token_hash VARCHAR2(64) PRIMARY KEY,
+				owner_id VARCHAR2(256) NOT NULL,
+				session_id VARCHAR2(128) NOT NULL,
+				title VARCHAR2(512) NOT NULL,
+				messages_json CLOB NOT NULL,
+				expires_at NUMBER NOT NULL
+			)
+			""",
+			"""
+			CREATE INDEX idx_vidhoor_share_session
+			ON vidhoor_share_snapshots(session_id, owner_id)
 			""",
 			"""
 			CREATE TABLE vidhoor_user_feedback (
@@ -233,8 +268,58 @@ class OracleChatHistoryRepository:
 						raise
 			connection.commit()
 
+	@contextmanager
+	def _transaction(self):
+		with self._connect() as connection:
+			try:
+				with connection.cursor() as cursor:
+					yield cursor
+				connection.commit()
+			except BaseException:
+				connection.rollback()
+				raise
+
+	def check_session_access(self, user_id: str, session_id: str) -> None:
+		"""Allow unused session IDs and existing sessions owned by the caller."""
+		with self._connect() as connection, connection.cursor() as cursor:
+			cursor.execute(
+				"SELECT 1 FROM vidhoor_chat_sessions WHERE session_id = :session_id AND user_id <> :user_id",
+				{"session_id": session_id, "user_id": user_id},
+			)
+			if cursor.fetchone():
+				raise SessionOwnershipError
+
+	@staticmethod
+	def _require_owned_session(cursor, user_id: str, session_id: str) -> None:
+		cursor.execute(
+			"SELECT 1 FROM vidhoor_chat_sessions WHERE session_id = :session_id AND user_id = :user_id FOR UPDATE",
+			{"session_id": session_id, "user_id": user_id},
+		)
+		if cursor.fetchone() is None:
+			raise SessionOwnershipError
+
 	def save_chat_turn(
 		self,
+		user_id: str,
+		session_id: str,
+		user_message: str,
+		assistant_message: str,
+		masked_entities: dict[str, str],
+		assistant_citations: list[dict[str, Any]] | None = None,
+		assistant_follow_ups: list[str] | None = None,
+		assistant_overall_confidence: float | None = None,
+		session_title: str | None = None,
+	) -> None:
+		with self._transaction() as cursor:
+			self._write_chat_turn(
+				cursor, user_id, session_id, user_message, assistant_message,
+				masked_entities, assistant_citations, assistant_follow_ups,
+				assistant_overall_confidence, session_title,
+			)
+
+	def _write_chat_turn(
+		self,
+		cursor,
 		user_id: str,
 		session_id: str,
 		user_message: str,
@@ -257,108 +342,95 @@ class OracleChatHistoryRepository:
 		if assistant_follow_ups:
 			assistant_follow_ups_json = json.dumps(assistant_follow_ups, ensure_ascii=False)
 
-		with self._connect() as connection:
-			with connection.cursor() as cursor:
+		owner = {"session_id": session_id, "user_id": user_id}
+		update = """
+			UPDATE vidhoor_chat_sessions SET updated_at = SYSTIMESTAMP
+			WHERE session_id = :session_id AND user_id = :user_id
+		"""
+		cursor.execute(update, owner)
+		if cursor.rowcount == 0:
+			try:
 				cursor.execute(
 					"""
-					MERGE INTO vidhoor_chat_sessions target
-					USING (
-						SELECT :session_id AS session_id,
-							   :user_id AS user_id,
-							   :title AS title
-						FROM dual
-					) source
-					ON (target.session_id = source.session_id)
-					WHEN MATCHED THEN
-						UPDATE SET target.updated_at = SYSTIMESTAMP
-					WHEN NOT MATCHED THEN
-						INSERT (session_id, user_id, title, created_at, updated_at)
-						VALUES (source.session_id, source.user_id, source.title, SYSTIMESTAMP, SYSTIMESTAMP)
+					INSERT INTO vidhoor_chat_sessions (session_id, user_id, title, created_at, updated_at)
+					VALUES (:session_id, :user_id, :title, SYSTIMESTAMP, SYSTIMESTAMP)
 					""",
-					{
-						"session_id": session_id,
-						"user_id": user_id,
-						"title": resolved_title,
-					},
+					{**owner, "title": resolved_title},
 				)
+			except oracledb.IntegrityError as exc:
+				if getattr(exc.args[0], "code", None) != 1:
+					raise
+				# Another transaction already owns the ID. Retry only with the same owner.
+				cursor.execute(update, owner)
+				if cursor.rowcount == 0:
+					raise SessionOwnershipError from None
 
-				cursor.execute(
-					"""
-					INSERT INTO vidhoor_chat_messages (
-						session_id,
-						user_id,
-						role,
-						content,
-						masked_entities,
-						citations_json,
-						follow_ups_json,
-						overall_confidence,
-						created_at
-					) VALUES (
-						:session_id,
-						:user_id,
-						'user',
-						:content,
-						:masked_entities,
-						NULL,
-						NULL,
-						NULL,
-						SYSTIMESTAMP
-					)
-					""",
-					{
-						"session_id": session_id,
-						"user_id": user_id,
-						"content": user_message,
-						"masked_entities": masked_entities_json,
-					},
-				)
+		cursor.execute(
+			"""
+			INSERT INTO vidhoor_chat_messages (
+				session_id,
+				user_id,
+				role,
+				content,
+				masked_entities,
+				citations_json,
+				follow_ups_json,
+				overall_confidence,
+				created_at
+			) VALUES (
+				:session_id,
+				:user_id,
+				'user',
+				:content,
+				:masked_entities,
+				NULL,
+				NULL,
+				NULL,
+				SYSTIMESTAMP
+			)
+			""",
+			{
+				"session_id": session_id,
+				"user_id": user_id,
+				"content": user_message,
+				"masked_entities": masked_entities_json,
+			},
+		)
 
-				cursor.execute(
-					"""
-					INSERT INTO vidhoor_chat_messages (
-						session_id,
-						user_id,
-						role,
-						content,
-						masked_entities,
-						citations_json,
-						follow_ups_json,
-						overall_confidence,
-						created_at
-					) VALUES (
-						:session_id,
-						:user_id,
-						'assistant',
-						:content,
-						:masked_entities,
-						:citations_json,
-						:follow_ups_json,
-						:overall_confidence,
-						SYSTIMESTAMP
-					)
-					""",
-					{
-						"session_id": session_id,
-						"user_id": user_id,
-						"content": assistant_message,
-						"masked_entities": masked_entities_json,
-						"citations_json": assistant_citations_json,
-						"follow_ups_json": assistant_follow_ups_json,
-						"overall_confidence": assistant_overall_confidence,
-					},
-				)
-
-				cursor.execute(
-					"""
-					UPDATE vidhoor_chat_sessions
-					SET updated_at = SYSTIMESTAMP
-					WHERE session_id = :session_id
-					""",
-					{"session_id": session_id},
-				)
-
-			connection.commit()
+		cursor.execute(
+			"""
+			INSERT INTO vidhoor_chat_messages (
+				session_id,
+				user_id,
+				role,
+				content,
+				masked_entities,
+				citations_json,
+				follow_ups_json,
+				overall_confidence,
+				created_at
+			) VALUES (
+				:session_id,
+				:user_id,
+				'assistant',
+				:content,
+				:masked_entities,
+				:citations_json,
+				:follow_ups_json,
+				:overall_confidence,
+				SYSTIMESTAMP
+			)
+			""",
+			{
+				"session_id": session_id,
+				"user_id": user_id,
+				"content": assistant_message,
+				"masked_entities": masked_entities_json,
+				"citations_json": assistant_citations_json,
+				"follow_ups_json": assistant_follow_ups_json,
+				"overall_confidence": assistant_overall_confidence,
+			},
+		)
 
 	def list_sessions(self, user_id: str, limit: int = 50) -> list[dict[str, Any]]:
 		"""Return session summaries for a specific user."""
@@ -427,28 +499,68 @@ class OracleChatHistoryRepository:
 
 		return updated
 
-	def delete_session(self, user_id: str, session_id: str) -> bool:
-		"""Delete a user-owned session and all its messages."""
-		with self._connect() as connection:
-			with connection.cursor() as cursor:
-				cursor.execute(
-					"""
-					DELETE FROM vidhoor_chat_messages
-					WHERE session_id = :session_id AND user_id = :user_id
-					""",
-					{"session_id": session_id, "user_id": user_id},
-				)
-				cursor.execute(
-					"""
-					DELETE FROM vidhoor_chat_sessions
-					WHERE session_id = :session_id AND user_id = :user_id
-					""",
-					{"session_id": session_id, "user_id": user_id},
-				)
-				deleted = cursor.rowcount > 0
-			connection.commit()
+	def add(self, snapshot: Snapshot) -> None:
+		if not snapshot.session_id:
+			raise ValueError("A persisted snapshot requires a session ID")
+		with self._transaction() as cursor:
+			self._require_owned_session(cursor, snapshot.owner_id, snapshot.session_id)
+			cursor.execute(
+				"""INSERT INTO vidhoor_share_snapshots
+					(token_hash, owner_id, title, messages_json, expires_at, session_id)
+					VALUES (:token_hash, :owner_id, :title, :messages_json, :expires_at, :session_id)""",
+				{
+					"token_hash": snapshot.token_hash,
+					"owner_id": snapshot.owner_id,
+					"title": snapshot.title,
+					"messages_json": json.dumps(snapshot.messages, ensure_ascii=False),
+					"expires_at": snapshot.expires_at,
+					"session_id": snapshot.session_id,
+				},
+			)
 
-		return deleted
+	def get(self, token_hash: str) -> Snapshot | None:
+		with self._connect() as connection, connection.cursor() as cursor:
+			cursor.execute(
+				"""SELECT owner_id, title, messages_json, expires_at, session_id
+					FROM vidhoor_share_snapshots WHERE token_hash = :token_hash""",
+				{"token_hash": token_hash},
+			)
+			row = cursor.fetchone()
+			if row is None:
+				return None
+			owner_id, title, payload, expires_at, session_id = row
+			if hasattr(payload, "read"):
+				payload = payload.read()
+			return Snapshot(token_hash, owner_id, title, tuple(json.loads(payload)), float(expires_at), session_id)
+
+	def delete(self, owner_id: str, token_hash: str) -> bool:
+		with self._transaction() as cursor:
+			cursor.execute(
+				"DELETE FROM vidhoor_share_snapshots WHERE owner_id = :owner_id AND token_hash = :token_hash",
+				{"owner_id": owner_id, "token_hash": token_hash},
+			)
+			return cursor.rowcount == 1
+
+	def delete_session(self, user_id: str, session_id: str) -> bool:
+		"""Delete an owned session and detach its owner's saved resources."""
+		with self._transaction() as cursor:
+			try:
+				self._require_owned_session(cursor, user_id, session_id)
+			except SessionOwnershipError:
+				return False
+			owner = {"session_id": session_id, "user_id": user_id}
+			cursor.execute(
+				"DELETE FROM vidhoor_share_snapshots WHERE owner_id = :user_id AND session_id = :session_id",
+				owner,
+			)
+			cursor.execute("DELETE FROM vidhoor_chat_messages WHERE session_id = :session_id", {"session_id": session_id})
+			for table in ("vidhoor_user_drafts", "vidhoor_user_evidence"):
+				cursor.execute(
+					f"UPDATE {table} SET session_id = NULL WHERE session_id = :session_id AND user_id = :user_id",
+					owner,
+				)
+			cursor.execute("DELETE FROM vidhoor_chat_sessions WHERE session_id = :session_id AND user_id = :user_id", owner)
+			return cursor.rowcount == 1
 
 	def get_session_messages(self, user_id: str, session_id: str) -> list[dict[str, Any]]:
 		"""Return ordered messages for a user-owned session."""
@@ -520,58 +632,64 @@ class OracleChatHistoryRepository:
 		masked_summary: str,
 		masked_analysis: str,
 		session_id: str | None = None,
+		*,
+		chat_turn: dict[str, Any] | None = None,
 	) -> None:
 		"""Persist encrypted evidence payload and anonymized OCR/legal text."""
 
-		with self._connect() as connection:
-			with connection.cursor() as cursor:
-				cursor.execute(
-					"""
-					INSERT INTO vidhoor_user_evidence (
-						evidence_id,
-						user_id,
-						session_id,
-						file_name,
-						file_extension,
-						encryption_alg,
-						key_id,
-						iv_b64,
-						encrypted_payload_b64,
-						masked_summary,
-						masked_analysis,
-						created_at,
-						updated_at
-					) VALUES (
-						:evidence_id,
-						:user_id,
-						:session_id,
-						:file_name,
-						:file_extension,
-						:encryption_alg,
-						:key_id,
-						:iv_b64,
-						:encrypted_payload_b64,
-						:masked_summary,
-						:masked_analysis,
-						SYSTIMESTAMP,
-						SYSTIMESTAMP
-					)
-					""",
-					{
-						"evidence_id": evidence_id,
-						"user_id": user_id,
-						"session_id": session_id,
-						"file_name": file_name,
-						"file_extension": file_extension,
-						"encryption_alg": encryption_alg,
-						"key_id": key_id,
-						"iv_b64": iv_b64,
-						"encrypted_payload_b64": encrypted_payload_b64,
-						"masked_summary": masked_summary,
-						"masked_analysis": masked_analysis,
-					},
+		with self._transaction() as cursor:
+			if chat_turn is not None:
+				if not session_id:
+					raise ValueError("A linked turn requires a session ID")
+				self._write_chat_turn(cursor, user_id, session_id, **chat_turn)
+			elif session_id is not None:
+				self._require_owned_session(cursor, user_id, session_id)
+			cursor.execute(
+				"""
+				INSERT INTO vidhoor_user_evidence (
+					evidence_id,
+					user_id,
+					session_id,
+					file_name,
+					file_extension,
+					encryption_alg,
+					key_id,
+					iv_b64,
+					encrypted_payload_b64,
+					masked_summary,
+					masked_analysis,
+					created_at,
+					updated_at
+				) VALUES (
+					:evidence_id,
+					:user_id,
+					:session_id,
+					:file_name,
+					:file_extension,
+					:encryption_alg,
+					:key_id,
+					:iv_b64,
+					:encrypted_payload_b64,
+					:masked_summary,
+					:masked_analysis,
+					SYSTIMESTAMP,
+					SYSTIMESTAMP
 				)
-			connection.commit()
+				""",
+				{
+					"evidence_id": evidence_id,
+					"user_id": user_id,
+					"session_id": session_id,
+					"file_name": file_name,
+					"file_extension": file_extension,
+					"encryption_alg": encryption_alg,
+					"key_id": key_id,
+					"iv_b64": iv_b64,
+					"encrypted_payload_b64": encrypted_payload_b64,
+					"masked_summary": masked_summary,
+					"masked_analysis": masked_analysis,
+				},
+			)
 
 	def list_user_evidence(
 		self,
@@ -670,52 +788,58 @@ class OracleChatHistoryRepository:
 		draft_content: str,
 		session_id: str | None = None,
 		draft_meta: dict[str, Any] | None = None,
+		*,
+		chat_turn: dict[str, Any] | None = None,
 	) -> None:
 		"""Persist one generated legal draft for a user."""
 		draft_meta_json = json.dumps(draft_meta or {}, ensure_ascii=False)
 
-		with self._connect() as connection:
-			with connection.cursor() as cursor:
-				cursor.execute(
-					"""
-					INSERT INTO vidhoor_user_drafts (
-						draft_id,
-						user_id,
-						email_id,
-						session_id,
-						application_type,
-						title,
-						draft_content,
-						draft_meta_json,
-						delivery_status,
-						created_at,
-						updated_at
-					) VALUES (
-						:draft_id,
-						:user_id,
-						:email_id,
-						:session_id,
-						:application_type,
-						:title,
-						:draft_content,
-						:draft_meta_json,
-						'generated',
-						SYSTIMESTAMP,
-						SYSTIMESTAMP
-					)
-					""",
-					{
-						"draft_id": draft_id,
-						"user_id": user_id,
-						"email_id": email_id,
-						"session_id": session_id,
-						"application_type": application_type,
-						"title": title,
-						"draft_content": draft_content,
-						"draft_meta_json": draft_meta_json,
-					},
+		with self._transaction() as cursor:
+			if chat_turn is not None:
+				if not session_id:
+					raise ValueError("A linked turn requires a session ID")
+				self._write_chat_turn(cursor, user_id, session_id, **chat_turn)
+			elif session_id is not None:
+				self._require_owned_session(cursor, user_id, session_id)
+			cursor.execute(
+				"""
+				INSERT INTO vidhoor_user_drafts (
+					draft_id,
+					user_id,
+					email_id,
+					session_id,
+					application_type,
+					title,
+					draft_content,
+					draft_meta_json,
+					delivery_status,
+					created_at,
+					updated_at
+				) VALUES (
+					:draft_id,
+					:user_id,
+					:email_id,
+					:session_id,
+					:application_type,
+					:title,
+					:draft_content,
+					:draft_meta_json,
+					'generated',
+					SYSTIMESTAMP,
+					SYSTIMESTAMP
 				)
-			connection.commit()
+				""",
+				{
+					"draft_id": draft_id,
+					"user_id": user_id,
+					"email_id": email_id,
+					"session_id": session_id,
+					"application_type": application_type,
+					"title": title,
+					"draft_content": draft_content,
+					"draft_meta_json": draft_meta_json,
+				},
+			)
 
 	def save_user_feedback(
 		self,
@@ -1323,46 +1447,34 @@ class OracleChunkRepository:
 
 
 _chat_repo = None
+_chat_repo_lock = Lock()
 
 
 def get_chat_repo():
-    """Return a chat history repository, preferring Oracle when configured, else SQLite."""
+    """Publish the configured repository only after successful initialization."""
     global _chat_repo
-    if _chat_repo is not None:
-        return _chat_repo
+    with _chat_repo_lock:
+        if _chat_repo is not None:
+            return _chat_repo
 
-    # Ensure .env is loaded before we inspect ORACLE_* (dotenv is normally only
-    # loaded later inside the repository __init__, which would otherwise cause a
-    # false SQLite fallback when the process relies on .env rather than env_file).
-    _load_environment()
+        _load_environment()
+        backend = os.getenv("VIDHOOR_STORAGE_BACKEND", "auto").strip().casefold()
+        if backend not in {"auto", "oracle", "sqlite"}:
+            raise EnvironmentError("Invalid chat storage backend")
+        configured = [bool(os.getenv(name)) for name in ("ORACLE_USER", "ORACLE_PASSWORD", "ORACLE_DSN")]
+        if backend == "oracle" or (backend == "auto" and any(configured)):
+            if not all(configured):
+                raise EnvironmentError("Oracle chat storage configuration is incomplete")
+            repo = OracleChatHistoryRepository()
+            try:
+                repo.initialize_schema()
+            except Exception:
+                if repo._pool is not None:
+                    repo._pool.close()
+                raise
+        else:
+            from sqlite_chat_repo import SQLiteChatHistoryRepository
 
-    user = os.environ.get("ORACLE_USER")
-    password = os.environ.get("ORACLE_PASSWORD")
-    dsn = os.environ.get("ORACLE_DSN")
-    if user and password and dsn:
-        logger.info(
-            "Chat history repository: Oracle Autonomous DB (user=%s, dsn=%s)",
-            user,
-            dsn,
-        )
-        _chat_repo = OracleChatHistoryRepository()
-    else:
-        missing = [
-            name
-            for name, val in (
-                ("ORACLE_USER", user),
-                ("ORACLE_PASSWORD", password),
-                ("ORACLE_DSN", dsn),
-            )
-            if not val
-        ]
-        logger.warning(
-            "Chat history repository: SQLite FALLBACK (missing Oracle env: %s). "
-            "History will NOT persist across container restarts/deploys. "
-            "Set ORACLE_USER, ORACLE_PASSWORD, ORACLE_DSN (+ wallet) to use Oracle.",
-            ", ".join(missing),
-        )
-        from sqlite_chat_repo import SQLiteChatHistoryRepository
-        _chat_repo = SQLiteChatHistoryRepository()
-    _chat_repo.initialize_schema()
-    return _chat_repo
+            repo = SQLiteChatHistoryRepository()
+        _chat_repo = repo
+        return repo

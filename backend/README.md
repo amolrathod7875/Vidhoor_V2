@@ -34,7 +34,9 @@ FastAPI backend for legal chat, retrieval, drafting, OCR/FIR analysis, evidence 
   - `translate_helsinki.py` — translation pipeline helpers
   - `draft_exporter.py` — draft export helpers (PDF/DOCX)
   - `draft_mailer.py` — SMTP delivery helpers
-- `data/` — legal source files used for ingestion
+- `data/` — legal source files used for ingestion. Never served or deployed
+- `public_legal/` — copies of public statutes served at `/legal`, limited to `public_corpus_manifest.txt`
+- `private_data/` — local SQLite database
   - `Case/` — case-law source documents
   - statute PDFs (BNS, BNSS, BSA, Constitution, etc.)
 - `wallet/` — Oracle wallet/config files
@@ -118,11 +120,22 @@ python -m uvicorn main:app --host 127.0.0.1 --port 8001 --reload
 ### CORS
 
 - `CORS_ALLOW_ORIGINS` (comma-separated origins, optional)
-- `CORS_ALLOW_ORIGIN_REGEX` (optional, default allows `https://*.vercel.app`)
+- `CORS_ALLOW_ORIGIN_REGEX` (optional, no default)
+
+### Outbound data policy
+
+`services/egress_policy.py` decides what may leave the server. Anything not approved returns 403.
+
+| Setting | Default | Allows |
+| --- | --- | --- |
+| `EGRESS_LLM_ENABLED` | `true` | Masked chat to the LLM |
+| `EGRESS_LLM_CONFIDENTIAL_APPROVED` | `false` | Masked documents and case facts to the LLM. Required for document analysis and drafting |
+| `EGRESS_OCR_CONFIDENTIAL_APPROVED` | `false` | The original, unmasked file to OCR.space when it has no usable text layer |
+| `EGRESS_EMAIL_APPROVED` | `false` | Drafts to the owner's verified address |
 
 ### Live Indian Kanoon links
 
-- `ENABLE_INDIAN_KANOON_LINKS` (default `true`)
+- `ENABLE_INDIAN_KANOON_LINKS` (default `false`; sends only Act names, section numbers and fixed topics)
 - `INDIAN_KANOON_MAX_LINKS` (default `3`, recommended <= `5`)
 - `INDIAN_KANOON_TRIGGER_MODE`
   - `recent_only`: only recent/current/year-specific case requests
@@ -139,7 +152,7 @@ python -m uvicorn main:app --host 127.0.0.1 --port 8001 --reload
 ### Draft email
 
 - `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`
-- `SMTP_FROM_EMAIL`, `SMTP_USE_TLS`
+- `SMTP_FROM_EMAIL` (STARTTLS is always required)
 
 ## Development Notes
 

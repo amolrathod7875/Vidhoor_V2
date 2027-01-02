@@ -186,7 +186,6 @@ export function VidhoorSidebar({
         headers: {
           "Content-Type": "application/json",
           ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
-          ...(user?.email ? { "X-User-Email": user.email } : {}),
         },
         body: JSON.stringify({
           message,

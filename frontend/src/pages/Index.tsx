@@ -1,5 +1,7 @@
 import { useState, useCallback, useEffect, useRef } from "react";
 import { toast } from "sonner";
+import { ApiError, toApiError } from "@/lib/apiError";
+import { apiBaseUrl, resolveBackendUrl } from "@/lib/backendUrl";
 import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { VidhoorSidebar } from "@/components/VidhoorSidebar";
 import { ChatArea } from "@/components/ChatArea";
@@ -60,6 +62,7 @@ interface OCRAnalyzeApiResponse {
     page: number;
     detected_language: string;
     text_en: string;
+    translation_status?: "english_source" | "translated" | "original_retained";
   }>;
   citations?: Citation[];
   overall_confidence?: number | null;
@@ -167,6 +170,20 @@ interface SessionShareApiResponse {
   expires_at?: string | null;
 }
 
+type SharePreview = { approval_id: string; title: string; messages: { role: string; content: string }[] };
+type EmailPreview = {
+  approval_id: string;
+  recipient_email: string;
+  subject: string;
+  draft_title: string;
+  draft_content: string;
+  disclaimer: string;
+};
+type OutboundPreview = { route: string } & (
+  | ({ kind: "share" } & SharePreview)
+  | ({ kind: "email" } & EmailPreview)
+);
+
 type DraftFlowState =
   | { step: "idle" }
   | { step: "awaitingType"; sessionId: string }
@@ -180,64 +197,18 @@ const SUPPORTED_DRAFT_TYPES = new Set([
   "custom",
 ]);
 
-const resolveApiBaseUrl = (): string => {
-  const configured = String(import.meta.env.VITE_API_BASE_URL || "").trim();
-  if (configured) {
-    return configured
-      .replace(/\/$/, "")
-      .replace(/\/api$/i, "");
-  }
+const API_BASE_URL = apiBaseUrl();
 
-  const host = String(window.location.hostname || "").toLowerCase();
-  const isLocalHost = host === "localhost" || host === "127.0.0.1";
-  if (isLocalHost) {
-    return "http://127.0.0.1:8001";
-  }
-
-  // On deployed frontend (for example Vercel), rely on same-origin /api rewrites.
-  return String(window.location.origin || "").replace(/\/$/, "");
-};
-
-const API_BASE_URL = resolveApiBaseUrl();
-
-const resolveLegalDocsBaseUrl = (): string => {
-  const configured = String(import.meta.env.VITE_LEGAL_DOCS_BASE_URL || "").trim();
-  if (configured) {
-    return configured.replace(/\/$/, "");
-  }
-
-  if (API_BASE_URL) {
-    return API_BASE_URL;
-  }
-
-  const host = String(window.location.hostname || "").toLowerCase();
-  const isLocalHost = host === "localhost" || host === "127.0.0.1";
-  if (isLocalHost) {
-    return "http://127.0.0.1:8001";
-  }
-
-  return String(window.location.origin || "").replace(/\/$/, "");
-};
-
-const LEGAL_DOCS_BASE_URL = resolveLegalDocsBaseUrl();
+const configuredLegalUrl = String(import.meta.env.VITE_LEGAL_DOCS_BASE_URL || "").trim();
+const LEGAL_DOCS_BASE_URL = configuredLegalUrl
+  ? resolveBackendUrl(configuredLegalUrl, new URL(window.location.href))
+  : API_BASE_URL;
 
 let nextMessageId = 1;
 
 const createMessageId = (): string => `msg-${nextMessageId++}`;
 const createLocalSessionId = (): string => `local-${crypto.randomUUID()}`;
 
-const toPrintableText = (value: string): string => {
-  let text = String(value || "").replace(/\r\n/g, "\n");
-  text = text.replace(/^#{1,6}\s*/gm, "");
-  text = text.replace(/\*\*(.*?)\*\*/g, "$1");
-  text = text.replace(/__(.*?)__/g, "$1");
-  text = text.replace(/`(.*?)`/g, "$1");
-  text = text.replace(/^\s*[-*]\s+/gm, "• ");
-  text = text.replace(/\[(?:[A-Z0-9_'\s]+)\]/g, "");
-  text = text.replace(/[ \t]+/g, " ");
-  text = text.replace(/\n{3,}/g, "\n\n");
-  return text.trim();
-};
 
 function ChatApp() {
   const { user, logout } = useAuth();
@@ -252,6 +223,8 @@ function ChatApp() {
   const [activeDocuments, setActiveDocuments] = useState<ActiveDocumentContext[]>([]);
   const [draftHistory, setDraftHistory] = useState<DraftRecordApiResponse[]>([]);
   const [draftFlow, setDraftFlow] = useState<DraftFlowState>({ step: "idle" });
+  const [outboundPreview, setOutboundPreview] = useState<OutboundPreview | null>(null);
+  const [isConfirmingOutbound, setIsConfirmingOutbound] = useState(false);
   const [renameDialogOpen, setRenameDialogOpen] = useState(false);
   const [renameValue, setRenameValue] = useState("");
   const [composerText, setComposerText] = useState("");
@@ -583,7 +556,7 @@ function ChatApp() {
         });
 
         if (!response.ok) {
-          throw new Error(`Backend request failed with status ${response.status}`);
+          throw await toApiError(response, "Backend request failed");
         }
 
         const data = (await response.json()) as ChatApiResponse;
@@ -611,10 +584,12 @@ function ChatApp() {
         console.error(error);
         addMessage(
           "assistant",
-          "I could not reach the Vidhoor backend right now. Please try again.",
+          error instanceof ApiError
+            ? error.message
+            : "I could not reach the Vidhoor backend right now. Please try again.",
           sid
         );
-        toast.error("Backend connection failed");
+        toast.error(error instanceof ApiError ? "Request not completed" : "Backend connection failed");
       } finally {
         setIsTyping(false);
       }
@@ -854,7 +829,6 @@ function ChatApp() {
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${token}`,
-            "X-User-Email": user.email ?? "",
           },
           body: JSON.stringify({
             application_type: applicationType,
@@ -865,7 +839,7 @@ function ChatApp() {
         });
 
         if (!response.ok) {
-          throw new Error(`Draft generation failed with status ${response.status}`);
+          throw await toApiError(response, "Draft generation failed");
         }
 
         const data = (await response.json()) as DraftGenerateApiResponse;
@@ -880,7 +854,9 @@ function ChatApp() {
         console.error(error);
         addMessage(
           "assistant",
-          "I couldn't generate the legal draft right now. Please retry with clearer facts.",
+          error instanceof ApiError
+            ? error.message
+            : "I couldn't generate the legal draft right now. Please retry with clearer facts.",
           sessionId
         );
         toast.error("Draft generation failed");
@@ -922,6 +898,10 @@ function ChatApp() {
     if (files.length === 0) {
       return;
     }
+    if (!user) {
+      setLoginOpen(true);
+      return;
+    }
 
     let sid = activeId;
 
@@ -958,7 +938,7 @@ function ChatApp() {
     setIsTyping(true);
 
     try {
-      const token = user ? await user.getIdToken() : null;
+      const token = await user.getIdToken();
       for (const file of filesToUpload) {
         addMessage("user", `Uploaded document: ${file.name}`, sid);
         const encryptedUpload = await encryptFileForUpload(file);
@@ -974,16 +954,20 @@ function ChatApp() {
         const response = await fetch(`${API_BASE_URL}/api/fir/analyze`, {
           method: "POST",
           headers: {
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            Authorization: `Bearer ${token}`,
           },
           body: formData,
         });
 
         if (!response.ok) {
-          throw new Error(`Document analysis failed with status ${response.status}`);
+          throw await toApiError(response, "Document analysis failed");
         }
 
         const data = (await response.json()) as OCRAnalyzeApiResponse;
+        const untranslatedPages = data.extracted_pages.filter((page) => page.translation_status === "original_retained");
+        if (untranslatedPages.length) {
+          toast.warning("Original text retained for pages " + untranslatedPages.map((page) => page.page).join(", "));
+        }
         const extractedContext = data.extracted_pages
           .map((page) => `[Page ${page.page}]\n${page.text_en}`)
           .join("\n\n")
@@ -1028,7 +1012,9 @@ function ChatApp() {
       console.error(error);
       addMessage(
         "assistant",
-        "I could not process this document right now. Please try again with a clearer scan or a supported file type.",
+        error instanceof ApiError
+          ? error.message
+          : "I could not process this document right now. Please try again with a clearer scan or a supported file type.",
         sid
       );
       toast.error("Document processing failed");
@@ -1099,7 +1085,7 @@ function ChatApp() {
     }
   };
 
-  const handleOpenDraftMailComposer = async (draftId: string) => {
+  const openOutboundPreview = async (route: string, kind: OutboundPreview["kind"]) => {
     if (!user) {
       setLoginOpen(true);
       return;
@@ -1107,32 +1093,73 @@ function ChatApp() {
 
     try {
       const token = await user.getIdToken();
-      const response = await fetch(`${API_BASE_URL}/api/drafts/${encodeURIComponent(draftId)}`, {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
+      const response = await fetch(route + "/preview", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+        cache: "no-store",
       });
-
-      if (!response.ok) {
-        throw new Error(`Could not load draft (${response.status})`);
-      }
-
-      const draft = (await response.json()) as DraftRecordApiResponse;
-      const subject = toPrintableText(`Vidhoor Draft: ${draft.title}`);
-      const body = `${toPrintableText(draft.draft_content)}\n\n--\nThis draft was prepared in Vidhoor and should be reviewed before sending.`;
-      const gmailUrl =
-        `https://mail.google.com/mail/?view=cm&fs=1&tf=1` +
-        `&su=${encodeURIComponent(subject)}` +
-        `&body=${encodeURIComponent(body)}`;
-
-      window.open(gmailUrl, "_blank", "noopener,noreferrer");
-      toast.success("Gmail compose opened. Fill To/CC/BCC and send.");
+      if (!response.ok) throw await toApiError(response, "Could not load preview");
+      const preview: unknown = await response.json();
+      setOutboundPreview(kind === "share"
+        ? { ...(preview as SharePreview), route, kind }
+        : { ...(preview as EmailPreview), route, kind });
     } catch (error) {
-      console.error(error);
-      const fallback = "mailto:";
-      window.open(fallback, "_self");
-      toast.error("Could not prefill draft; opened default mail app.");
+      toast.error(error instanceof ApiError ? error.message : "Could not load preview");
+    }
+  };
+
+  const handleOpenDraftMailComposer = (draftId: string) =>
+    openOutboundPreview(`${API_BASE_URL}/api/drafts/${encodeURIComponent(draftId)}/email`, "email");
+
+  const confirmOutbound = async () => {
+    if (!outboundPreview || !user || isConfirmingOutbound) return;
+    const preview = outboundPreview;
+    setIsConfirmingOutbound(true);
+
+    try {
+      const token = await user.getIdToken();
+      const response = await fetch(preview.route, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ approval_id: preview.approval_id }),
+        cache: "no-store",
+      });
+      if (!response.ok) throw await toApiError(response, "Could not complete the approved action");
+      const result = await response.json();
+      if (preview.kind === "email") {
+        if (result.sent) toast.success(result.message || "Draft sent");
+        else toast.error(result.message || "Draft could not be sent");
+      } else {
+        const share = result as SessionShareApiResponse;
+        const revoke = async () => {
+          try {
+            const bearer = await user.getIdToken();
+            const revoked = await fetch(`${API_BASE_URL}/api/shared/${encodeURIComponent(share.share_id)}`, {
+              method: "DELETE",
+              headers: { Authorization: `Bearer ${bearer}` },
+            });
+            if (!revoked.ok) throw await toApiError(revoked, "Could not revoke the link");
+            toast.success("Link revoked");
+          } catch (error) {
+            toast.error(error instanceof ApiError ? error.message : "Could not revoke the link");
+          }
+        };
+        try {
+          await navigator.clipboard.writeText(share.share_url);
+          toast.success("Share link copied", { action: { label: "Revoke", onClick: () => void revoke() } });
+        } catch {
+          toast("Share link created", {
+            description: share.share_url,
+            action: { label: "Revoke", onClick: () => void revoke() },
+          });
+        }
+      }
+      setOutboundPreview(null);
+    } catch (error) {
+      setOutboundPreview(null);
+      toast.error(error instanceof ApiError ? error.message : "Could not complete the approved action");
+    } finally {
+      setIsConfirmingOutbound(false);
     }
   };
 
@@ -1377,61 +1404,8 @@ function ChatApp() {
     }
   };
 
-  const handleShareSession = async (id: string) => {
-    const session = sessions.find((s) => s.id === id);
-    if (!session) return;
-
-    try {
-      let shareUrl = "";
-
-      if (user) {
-        const token = await user.getIdToken();
-        const response = await fetch(
-          `${API_BASE_URL}/api/history/sessions/${id}/share`,
-          {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${token}`,
-              "X-Frontend-Origin": window.location.origin,
-            },
-          }
-        );
-
-        if (!response.ok) {
-          throw new Error(`Failed to create share link (${response.status})`);
-        }
-
-        const payload = (await response.json()) as SessionShareApiResponse;
-        shareUrl = String(payload.share_url || "").trim();
-      }
-
-      if (!shareUrl) {
-        throw new Error("Unable to generate share URL");
-      }
-
-      const shareData = {
-        title: session.title,
-        text: `Shared conversation: ${session.title}`,
-        url: shareUrl,
-      };
-
-      if (navigator.share) {
-        try {
-          await navigator.share(shareData);
-          return;
-        } catch {
-          // If user cancels native share, do not show an error toast.
-          return;
-        }
-      }
-
-      await navigator.clipboard.writeText(shareUrl);
-      toast.success("Share link copied to clipboard");
-    } catch (error) {
-      console.error(error);
-      toast.error("Could not create share link");
-    }
-  };
+  const handleShareSession = (id: string) =>
+    openOutboundPreview(`${API_BASE_URL}/api/history/sessions/${encodeURIComponent(id)}/share`, "share");
 
   const handleRenameSession = async (id: string, newTitle: string) => {
     try {
@@ -1826,6 +1800,43 @@ function ChatApp() {
       </div>
 
       <LoginModal open={loginOpen} onOpenChange={setLoginOpen} />
+
+      <Dialog open={outboundPreview !== null} onOpenChange={(open) => {
+        if (!open && !isConfirmingOutbound) setOutboundPreview(null);
+      }}>
+        <DialogContent className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{outboundPreview?.kind === "share" ? "Review shared conversation" : "Review draft email"}</DialogTitle>
+          </DialogHeader>
+          <div className="max-h-[50vh] space-y-4 overflow-y-auto text-sm">
+            {outboundPreview?.kind === "share" ? (
+              <>
+                <p>Anyone with the link can read this snapshot for up to seven days.</p>
+                <p className="font-semibold">{outboundPreview.title}</p>
+                {outboundPreview.messages.map((message, index) => (
+                  <p key={index} className="whitespace-pre-wrap break-words">
+                    <strong>{message.role === "user" ? "User" : "Vidhoor"}</strong>{"\n"}{message.content}
+                  </p>
+                ))}
+              </>
+            ) : outboundPreview ? (
+              <>
+                <p>To {outboundPreview.recipient_email}</p>
+                <p className="font-semibold">{outboundPreview.subject}</p>
+                <p className="font-semibold">{outboundPreview.draft_title}</p>
+                <p className="whitespace-pre-wrap break-words">{outboundPreview.draft_content}</p>
+                <p>{outboundPreview.disclaimer}</p>
+              </>
+            ) : null}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" disabled={isConfirmingOutbound} onClick={() => setOutboundPreview(null)}>Cancel</Button>
+            <Button disabled={isConfirmingOutbound} onClick={() => void confirmOutbound()}>
+              {outboundPreview?.kind === "share" ? "Create share link" : "Send email"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog
         open={renameDialogOpen}

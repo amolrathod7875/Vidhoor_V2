@@ -22,13 +22,6 @@ const PROMPT_CHIPS = [
   "IPR patent infringement basics",
 ];
 
-const formatConfidence = (value?: number | null): string => {
-  if (value === null || value === undefined || Number.isNaN(value)) {
-    return "N/A";
-  }
-  return `${Math.round(Math.max(0, Math.min(1, value)) * 100)}%`;
-};
-
 const formatDate = (raw?: string): string => {
   if (!raw) {
     return "N/A";
@@ -154,6 +147,7 @@ export function ChatArea({
                 <div className="prose prose-sm max-w-none whitespace-normal text-foreground dark:prose-invert prose-p:my-2 prose-ul:my-2 prose-ol:my-2 prose-li:my-1 prose-headings:my-2">
                   <ReactMarkdown
                     remarkPlugins={[remarkGfm]}
+                    disallowedElements={["img"]}
                     components={{
                       a: ({ node, href, ...props }) => (
                         <a
@@ -316,8 +310,6 @@ export function ChatArea({
                   {citation.snippet}
                 </p>
                 <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                  <span>Confidence: {formatConfidence(citation.confidence)}</span>
-                  <span>•</span>
                   <span>Updated: {formatDate(citation.last_updated)}</span>
                   {citation.source_url && (
                     <>
@@ -335,13 +327,6 @@ export function ChatArea({
                 </div>
               </div>
             ))}
-
-            {activeSourcesMessage?.overall_confidence !== null &&
-              activeSourcesMessage?.overall_confidence !== undefined && (
-                <p className="text-xs text-muted-foreground">
-                  Overall confidence: {formatConfidence(activeSourcesMessage.overall_confidence)}
-                </p>
-              )}
           </div>
         </DialogContent>
       </Dialog>

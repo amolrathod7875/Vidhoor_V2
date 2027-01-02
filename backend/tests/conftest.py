@@ -49,7 +49,9 @@ def guest_headers():
 def firebase_verifier(synthetic_users):
     def verify(token, **kwargs):
         if token not in synthetic_users:
-            raise ValueError("Unknown synthetic token")
+            from firebase_admin.auth import InvalidIdTokenError
+
+            raise InvalidIdTokenError("Unknown synthetic token")
         return dict(synthetic_users[token])
 
     return Mock(side_effect=verify)
@@ -139,6 +141,8 @@ def app_client(monkeypatch, sqlite_repo, provider_stubs, qdrant_stub, firebase_v
         isolated_routes.append(synthetic_mount)
     monkeypatch.setattr(main.app.router, "routes", isolated_routes)
 
+    # Synthetic fixtures are the only confidential input these tests process.
+    monkeypatch.setenv("EGRESS_LLM_CONFIDENTIAL_APPROVED", "true")
     monkeypatch.setattr(main, "get_chat_repo", lambda: sqlite_repo)
     monkeypatch.setattr(main, "get_llm_engine", lambda: provider_stubs.groq)
     monkeypatch.setattr(main, "get_ocr_service", lambda: provider_stubs.ocr)

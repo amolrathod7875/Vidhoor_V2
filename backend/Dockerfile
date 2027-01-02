@@ -10,10 +10,17 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && python -m spacy download en_core_web_lg
+
+# UID 1000 matches the default VM user, so it can read the mounted secrets.
+RUN useradd --create-home --uid 1000 app \
+    && install -d -o app -g app -m 700 /app/private_data
 
 COPY . .
 
+USER app
+
 EXPOSE 8000
 
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]

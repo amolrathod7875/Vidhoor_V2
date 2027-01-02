@@ -9,6 +9,13 @@ wallet/
 chroma/
 __pycache__/
 data/
+private_data/
+public_legal/
+*.db
+*.sqlite3
+*.pem
+*.key
+vidhoor-*.json
 
 # OCR/API credential files (SECURITY - DO NOT COMMIT)
 vidhoor-239930f200a8.json

@@ -11,6 +11,8 @@ from typing import Any, Callable, Optional
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 
+from legal_status import INSUFFICIENT_EVIDENCE, VERIFICATION_UNAVAILABLE, LegalStatus
+
 logger = logging.getLogger(__name__)
 
 
@@ -42,6 +44,7 @@ class AgenticRagResult:
     overall_confidence: Optional[float] = None
     clarifying_question: Optional[str] = None
     router_used: bool = False
+    legal_status: LegalStatus = "insufficient_evidence"
 
 
 @dataclass(slots=True)
@@ -107,7 +110,7 @@ class AgenticRagRunner:
                 ),
             ]
         )
-        self._router_chain = self._router_prompt | self._llm_engine.llm | StrOutputParser()
+        self._router_chain = self._router_prompt | self._llm_engine.legal_llm | StrOutputParser()
 
         self._judge_prompt = ChatPromptTemplate.from_messages(
             [
@@ -151,7 +154,7 @@ class AgenticRagRunner:
                 ),
             ]
         )
-        self._judge_chain = self._judge_prompt | self._llm_engine.llm | StrOutputParser()
+        self._judge_chain = self._judge_prompt | self._llm_engine.legal_llm | StrOutputParser()
 
     def run(
         self,
@@ -169,49 +172,61 @@ class AgenticRagRunner:
         )
 
         if retrieval["insufficient"]:
-            fallback_response = self._llm_engine.generate_general_response(masked_query)
             return AgenticRagResult(
-                response=fallback_response,
-                citations=retrieval["citations"],
-                overall_confidence=None,
-                clarifying_question=None,
+                response=INSUFFICIENT_EVIDENCE,
+                clarifying_question=retrieval["clarifying_question"] or None,
                 router_used=router_used,
             )
 
-        judge_decision = self._judge(
+        result = self.judge_evidence(
             masked_query=masked_query,
             requested_refs=retrieval["requested_refs"],
             context_blocks=retrieval["context_blocks"],
-        )
-
-        if judge_decision.status != "sufficient" or not judge_decision.final_answer:
-            if judge_decision.final_answer:
-                final_answer = self._normalize_answer(judge_decision.final_answer)
-            else:
-                try:
-                    final_answer = self._normalize_answer(
-                        self._llm_engine.generate_legal_response(
-                            masked_query=masked_query,
-                            retrieved_context_list=retrieval["context_blocks"],
-                        )
-                    )
-                except Exception:
-                    final_answer = self._llm_engine.generate_general_response(masked_query)
-            return AgenticRagResult(
-                response=final_answer,
-                citations=retrieval["citations"],
-                overall_confidence=None,
-                clarifying_question=None,
-                router_used=router_used,
-            )
-
-        final_answer = self._normalize_answer(judge_decision.final_answer)
-        return AgenticRagResult(
-            response=final_answer,
             citations=retrieval["citations"],
             overall_confidence=retrieval["overall_confidence"],
-            clarifying_question=None,
-            router_used=router_used,
+        )
+        result.router_used = router_used
+        return result
+
+    def judge_evidence(
+        self,
+        *,
+        masked_query: str,
+        requested_refs: list[str],
+        context_blocks: list[str],
+        citations: list[Any],
+        overall_confidence: float | None,
+    ) -> AgenticRagResult:
+        if not context_blocks or not citations:
+            return AgenticRagResult(response=INSUFFICIENT_EVIDENCE)
+        try:
+            decision = self._judge(
+                masked_query=masked_query,
+                requested_refs=requested_refs,
+                context_blocks=context_blocks,
+            )
+        except Exception:
+            logger.warning("Legal evidence judge unavailable")
+            return AgenticRagResult(
+                response=VERIFICATION_UNAVAILABLE, legal_status="verification_unavailable",
+            )
+
+        if decision.status == "insufficient":
+            return AgenticRagResult(
+                response=INSUFFICIENT_EVIDENCE, clarifying_question=decision.clarifying_question,
+            )
+        if decision.status == "sufficient" and decision.final_answer:
+            answer = self._normalize_answer(decision.final_answer)
+            if answer:
+                return AgenticRagResult(
+                    response=answer,
+                    citations=citations,
+                    overall_confidence=overall_confidence,
+                    legal_status="grounded",
+                )
+
+        return AgenticRagResult(
+            response=VERIFICATION_UNAVAILABLE, legal_status="verification_unavailable",
         )
 
     def _route(self, masked_query: str) -> tuple[RouterDecision, bool]:
@@ -282,8 +297,6 @@ class AgenticRagRunner:
             query_variants.append(focus_query)
 
         raw_citations: list[dict[str, Any]] = []
-        retrieved_context: list[str] = []
-        seen_context: set[str] = set()
         seen_citations: set[tuple[str, str]] = set()
 
         for act_filter in act_filters:
@@ -300,16 +313,6 @@ class AgenticRagRunner:
                         filter_status="active",
                         filter_act=None,
                     )
-
-                for context_chunk in retrieval.get("documents", []):
-                    chunk_text = str(context_chunk or "").strip()
-                    chunk_key = chunk_text.lower()
-                    if not chunk_text or chunk_key in seen_context:
-                        continue
-                    seen_context.add(chunk_key)
-                    retrieved_context.append(chunk_text)
-                    if len(retrieved_context) >= self._config.max_context_chunks:
-                        break
 
                 for item in retrieval.get("citations", []):
                     citation_doc_id = str(item.get("doc_id") or "")
@@ -374,8 +377,6 @@ class AgenticRagRunner:
             if len(context_blocks) >= self._config.max_context_chunks:
                 break
 
-        if not context_blocks and retrieved_context:
-            context_blocks = retrieved_context[: self._config.max_context_chunks]
 
         if not context_blocks:
             return {
@@ -540,46 +541,32 @@ class AgenticRagRunner:
         return decision, True
 
     def _parse_judge_output(self, raw_text: str) -> JudgeDecision:
-        data = self._safe_parse_json(raw_text)
-        if data is None:
-            extracted = self._extract_non_json_fields(raw_text)
-            if extracted.final_answer:
-                return JudgeDecision(status="sufficient", final_answer=extracted.final_answer)
-            if extracted.clarifying_question:
-                return JudgeDecision(
-                    status="insufficient",
-                    clarifying_question=extracted.clarifying_question,
-                )
+        def unique_object(pairs):
+            result = dict(pairs)
+            if len(result) != len(pairs):
+                raise ValueError("Duplicate judge output fields")
+            return result
 
-            cleaned = raw_text.strip()
-            if cleaned:
-                return JudgeDecision(status="sufficient", final_answer=cleaned)
-            return JudgeDecision(
-                status="insufficient",
-                clarifying_question=(
-                    "Please specify the Act and section/article reference you want covered."
-                ),
-            )
+        cleaned = raw_text.strip()
+        fence = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", cleaned, flags=re.DOTALL)
+        if fence:
+            cleaned = fence[1]
+        try:
+            data = json.loads(cleaned, object_pairs_hook=unique_object)
+        except ValueError:
+            return JudgeDecision(status="invalid")
 
-        status = str(data.get("status") or "").strip().lower()
-        if status not in {"sufficient", "insufficient"}:
-            status = "insufficient"
-
-        final_answer = data.get("final_answer")
-        clarifying_question = data.get("clarifying_question")
-        if status == "sufficient" and not final_answer:
-            status = "insufficient"
-
-        if status == "insufficient" and not clarifying_question:
-            clarifying_question = (
-                "Please specify the Act and section/article reference you want covered."
-            )
-
-        return JudgeDecision(
-            status=status,
-            final_answer=str(final_answer) if final_answer else None,
-            clarifying_question=str(clarifying_question) if clarifying_question else None,
-        )
+        if not isinstance(data, dict):
+            return JudgeDecision(status="invalid")
+        if data.get("status") == "sufficient" and set(data) == {"status", "final_answer"}:
+            answer = data["final_answer"]
+            if isinstance(answer, str) and answer.strip():
+                return JudgeDecision(status="sufficient", final_answer=answer.strip())
+        if data.get("status") == "insufficient" and set(data) == {"status", "clarifying_question"}:
+            question = data["clarifying_question"]
+            if isinstance(question, str) and question.strip():
+                return JudgeDecision(status="insufficient", clarifying_question=question.strip())
+        return JudgeDecision(status="invalid")
 
     def _safe_parse_json(self, raw_text: str) -> dict[str, Any] | None:
         if not raw_text:
@@ -603,41 +590,6 @@ class AgenticRagRunner:
         except json.JSONDecodeError:
             logger.debug("Failed to parse router/judge JSON")
             return None
-
-    def _extract_non_json_fields(self, raw_text: str) -> JudgeDecision:
-        status_match = re.search(r"\"status\"\s*:\s*\"(sufficient|insufficient)\"", raw_text, flags=re.IGNORECASE)
-        status = status_match.group(1).lower() if status_match else ""
-
-        final_answer = self._extract_inline_field(raw_text, "final_answer")
-        clarifying_question = self._extract_inline_field(raw_text, "clarifying_question")
-
-        if status == "sufficient" and final_answer:
-            return JudgeDecision(status="sufficient", final_answer=final_answer)
-
-        if status == "insufficient" and clarifying_question:
-            return JudgeDecision(status="insufficient", clarifying_question=clarifying_question)
-
-        if final_answer:
-            return JudgeDecision(status="sufficient", final_answer=final_answer)
-
-        if clarifying_question:
-            return JudgeDecision(status="insufficient", clarifying_question=clarifying_question)
-
-        return JudgeDecision(status="insufficient")
-
-    @staticmethod
-    def _extract_inline_field(raw_text: str, field_name: str) -> str | None:
-        pattern = rf"\"{re.escape(field_name)}\"\s*:\s*\""
-        match = re.search(pattern, raw_text, flags=re.IGNORECASE)
-        if not match:
-            return None
-
-        tail = raw_text[match.end():]
-        end_match = re.search(r"\"\s*[,}]\s*", tail)
-        value = tail if end_match is None else tail[: end_match.start()]
-
-        value = value.replace("\\n", "\n").replace("\\\"", "\"")
-        return value.strip() or None
 
     def _normalize_act_filters(self, values: Any) -> list[str | None]:
         if not isinstance(values, list):

@@ -7,7 +7,7 @@ locally, and recreates only the backend container.
 Stack:
 - FastAPI backend container (built on the VM)
 - Qdrant container
-- Nginx reverse proxy container (port 80 → backend:8000)
+- Nginx reverse proxy container (HTTPS on 443 → backend:8000)
 
 ## 0) OCI credentials you actually need
 
@@ -31,8 +31,8 @@ Recommended (free-tier eligible):
   (Always-Free cap is 4 OCPUs / 24 GB total in the tenancy.)
 - **Networking:** assign a **public IP**; create/attach a VCN.
 - **SSH:** paste your **public** key (generate with `ssh-keygen -t ed25519`).
-- **Security Lists / Ingress:** allow `22/tcp` (SSH) and `80/tcp` (nginx).
-  Optionally `8001/tcp` if you want direct backend access.
+- **Security Lists / Ingress:** allow `443/tcp`, `80/tcp` (certificate renewal only)
+  and `22/tcp` from your own address. Do not open the backend or Qdrant ports.
 - Note the **public IP** — that is `OCI_VM_HOST`.
 
 > Boot volume is 200 GB free-tier, plenty for the ~10–11 GB image + Qdrant data.
@@ -52,14 +52,15 @@ sudo git clone https://github.com/amolrathod7875/Vidhoor.git /opt/vidhoor
 sudo chown -R $USER:$USER /opt/vidhoor
 ```
 
-`.env`, `wallet/`, and `data/` are **not in git** — copy them from your machine
+`.env`, `wallet/`, and `public_legal/` are **not in git** — copy them from your machine
 once (and again if they change):
 
 ```bash
 # from your local machine
 scp backend/.env ubuntu@<VM_IP>:/opt/vidhoor/backend/.env
 scp -r backend/wallet ubuntu@<VM_IP>:/opt/vidhoor/backend/wallet
-scp -r backend/data  ubuntu@<VM_IP>:/opt/vidhoor/backend/data
+# Public statutes only. Never copy backend/data: it holds the chat database and OCR text.
+scp -r backend/public_legal ubuntu@<VM_IP>:/opt/vidhoor/backend/public_legal
 # Firebase Admin service-account JSON (gitignored; NOT in the image — mounted at runtime)
 scp backend/*firebase*admin*.json ubuntu@<VM_IP>:/opt/vidhoor/backend/
 ```
@@ -69,6 +70,25 @@ scp backend/*firebase*admin*.json ubuntu@<VM_IP>:/opt/vidhoor/backend/
 > container at `/app/<filename>` matching `FIREBASE_SERVICE_ACCOUNT_PATH` in
 > `.env`. Re-scp the key (and update `FIREBASE_SERVICE_ACCOUNT_PATH`) whenever you
 > switch Firebase projects, then `docker compose up -d --no-deps --force-recreate backend`.
+
+Only files listed in `public_corpus_manifest.txt` are served from `public_legal/`.
+
+### HTTPS certificate
+
+Browsers and Vercel need a certificate for a hostname, so point a DNS name at the VM first.
+Let's Encrypt certificates are free. Issue the first one before starting nginx, while port
+80 is unused, then put the folder holding `fullchain.pem` and `privkey.pem` in `VIDHOOR_TLS_DIR`:
+
+```bash
+sudo apt-get install -y certbot
+sudo certbot certonly --standalone -d <HOSTNAME>
+sudo install -d -m 700 /opt/vidhoor/tls
+sudo cp -L /etc/letsencrypt/live/<HOSTNAME>/{fullchain,privkey}.pem /opt/vidhoor/tls/
+echo "VIDHOOR_TLS_DIR=/opt/vidhoor/tls" | sudo tee /opt/vidhoor/backend/deploy/.env
+```
+
+Certificates expire after 90 days. To renew, stop nginx, run `sudo certbot renew`, copy the
+files again and start nginx. Compose refuses to start without `VIDHOOR_TLS_DIR`.
 
 First deploy (builds the image on the VM; ~15–40 min on first run, fast after):
 
@@ -94,31 +114,34 @@ Add these **repository secrets** (Settings → Secrets → Actions):
 - `OCI_VM_SSH_PORT` (optional, default `22`)
 
 > `git reset --hard` only touches tracked files; your untracked `.env`, `wallet/`,
-> and `data/` stay intact on the VM.
+> and `public_legal/` stay intact on the VM.
 
 ## 4) Verify
 
 ```bash
-curl http://<VM_IP>/
+curl https://<HOSTNAME>/
+curl -o /dev/null -w "%{http_code}\n" http://<HOSTNAME>/   # expect 403
 docker compose -f deploy/docker-compose.oci.yml ps
 ```
 
-If the security list allows ingress on `80`, open `http://<VM_IP>/` in a browser.
+Then open `https://<HOSTNAME>/` in a browser.
 
 ## 5) Frontend (Vercel)
 
-- `frontend/vercel.json` rewrites `/api` and `/legal` to the backend. Update the
-  hardcoded IP `161.118.160.239` → your new VM public IP, then redeploy on Vercel.
-- Optionally set Vercel env `VITE_API_BASE_URL` to `http://<VM_IP>`.
+- Set the Vercel build variable `VITE_API_BASE_URL` to `https://<HOSTNAME>`. The app
+  rejects plain HTTP except on localhost.
+- In `backend/.env`, add the frontend origin to `CORS_ALLOW_ORIGINS` and set
+  `LEGAL_SOURCE_BASE_URL=https://<HOSTNAME>/legal` and `APP_PUBLIC_BASE_URL` to the
+  frontend origin, which share links use.
 
 ## Notes
-- Nginx listens on `80` and proxies to backend on `8000` internally.
+- Nginx listens on `443` and proxies to backend on `8000` internally.
 - Qdrant data persists in the Docker volume `qdrant_data`.
 - Image is built for `linux/arm64` (A1 shape). If you ever use an x86 shape
   (`VM.Standard.E2.1.Micro`), rebuild natively on that VM (no cross-arch needed).
 
 ## Production
-- Backend is deployed at `http://130.210.10.231/` (nginx `:80` → backend `:8000`).
-- Frontend (Vercel) rewrites `/api` and `/legal` to this VM IP (see `frontend/vercel.json`).
+- The frontend calls the backend's HTTPS hostname directly. An earlier setup used plain
+  HTTP to the VM address; do not restore it.
 - Legal documents are ingested once into Qdrant (persistent volume); re-run
   `ingest_legal_resources.py` only to refresh the corpus.

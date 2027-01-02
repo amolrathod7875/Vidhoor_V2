@@ -61,7 +61,7 @@ class Citation:
 
 
 class MockLLMEngine:
-    def llm(self):
+    def legal_llm(self):
         m = mock.Mock()
         m.invoke.return_value = '{"status": "sufficient", "final_answer": "Section 64 of BNS defines punishment."}'
         original_invoke = m.invoke

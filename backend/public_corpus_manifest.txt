@@ -1,0 +1,8 @@
+# Reviewed public legal sources. One path per line, relative to backend/public_legal.
+# Add a file only after confirming it is a public document with no private data.
+BNS.pdf
+BNSS.pdf
+BSA.pdf
+CONSTITUTION.pdf
+The Digital Personal Data Protection Act.pdf
+it_act_2000.pdf

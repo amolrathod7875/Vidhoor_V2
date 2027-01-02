@@ -15,6 +15,9 @@ import sys
 import time
 from importlib import import_module
 from typing import Any, Optional
+from urllib.parse import urlsplit
+
+from legal_status import RetrievalUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -252,6 +255,9 @@ class QdrantManager:
         collection_name: str = "indian_law_v2",
         prefer_grpc: bool = True,
         embedding_model_name: str = "BAAI/bge-m3",
+        *,
+        cloud_url: str | None = None,
+        api_key: str | None = None,
     ) -> None:
         """Initialize Qdrant client.
 
@@ -260,24 +266,27 @@ class QdrantManager:
         until ingestion time so that diagnostics and connection checks
         work on low-RAM environments where BGE-M3 cannot be loaded.
         """
+        if cloud_url or api_key:
+            endpoint = urlsplit(cloud_url or "")
+            if (
+                endpoint.scheme != "https" or not endpoint.hostname
+                or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment
+                or endpoint.path.rstrip("/") or not api_key
+            ):
+                raise ValueError("Cloud vector storage requires a HTTPS origin and an API key")
+        self._cloud_url = cloud_url
+        self._api_key = api_key
         self.host = host
         self.port = port
         self.grpc_port = grpc_port
         self.collection_name = collection_name
-        self.prefer_grpc = prefer_grpc
+        self.prefer_grpc = prefer_grpc and cloud_url is None
         self.embedding_model_name = embedding_model_name
 
         self._expected_dense_dim: Optional[int] = None
 
         self.client = self._create_client()
-        logger.info(
-            "Qdrant client initialized for %s:%s (gRPC=%s, collection=%s). "
-            "Collection auto-creation deferred to ingestion time.",
-            host,
-            port,
-            grpc_port,
-            collection_name,
-        )
+        logger.info("Vector client initialized (%s)", "HTTPS" if cloud_url else "local transport")
 
     # ------------------------------------------------------------------
     # Connection
@@ -285,6 +294,10 @@ class QdrantManager:
     def _create_client(self) -> Any:
         qdrant_client = _lazy_import_qdrant_client()
         try:
+            if self._cloud_url:
+                return qdrant_client.QdrantClient(
+                    url=self._cloud_url, api_key=self._api_key, prefer_grpc=False, timeout=10,
+                )
             if self.prefer_grpc:
                 return qdrant_client.QdrantClient(
                     host=self.host,
@@ -297,10 +310,7 @@ class QdrantManager:
                 port=self.port,
             )
         except Exception as exc:
-            logger.error("Failed to connect to Qdrant at %s:%s: %s", self.host, self.port, exc)
-            raise RuntimeError(
-                f"Unable to connect to Qdrant at {self.host}:{self.port}"
-            ) from exc
+            raise RuntimeError("Unable to initialize vector storage") from exc
 
     # ------------------------------------------------------------------
     # Health
@@ -756,8 +766,7 @@ class QdrantManager:
                 final_limit=env["final_limit"],
             )
         except Exception as exc:
-            logger.error("Qdrant hybrid query failed: %s", exc)
-            return {"documents": [], "citations": []}
+            raise RetrievalUnavailable("Legal source index query failed") from exc
 
         if not results:
             return {"documents": [], "citations": []}

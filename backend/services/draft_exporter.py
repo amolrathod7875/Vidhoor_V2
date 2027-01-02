@@ -7,6 +7,10 @@ import re
 from io import BytesIO
 
 
+class UnsupportedDraftPdfText(ValueError):
+    """The bundled PDF font cannot faithfully display the draft."""
+
+
 def _normalize_lines(text: str) -> list[str]:
 	value = str(text or "").replace("\r\n", "\n")
 	return [line.rstrip() for line in value.split("\n")]
@@ -19,7 +23,6 @@ def _to_printable_text(text: str) -> str:
 	value = re.sub(r"__(.*?)__", r"\1", value)
 	value = re.sub(r"`(.*?)`", r"\1", value)
 	value = re.sub(r"^\s*[-*]\s+", "• ", value, flags=re.MULTILINE)
-	value = re.sub(r"\[(?:[A-Z0-9_'\s]+)\]", "", value)
 	value = re.sub(r"[ \t]+", " ", value)
 	value = re.sub(r"\n{3,}", "\n\n", value)
 	return value.strip()
@@ -38,6 +41,12 @@ def render_draft_pdf_bytes(title: str, draft_content: str, disclaimer: str) -> b
 	clean_content = _to_printable_text(draft_content)
 	clean_disclaimer = _to_printable_text(disclaimer)
 
+	try:
+		for text in (clean_title, clean_content, clean_disclaimer):
+			text.encode("cp1252")
+	except UnicodeEncodeError as exc:
+		raise UnsupportedDraftPdfText("Export as DOCX to preserve this draft's text.") from exc
+
 	buffer = BytesIO()
 	pdf = reportlab_canvas.Canvas(buffer, pagesize=reportlab_pagesizes.A4)
 	width, height = reportlab_pagesizes.A4
@@ -49,49 +58,37 @@ def render_draft_pdf_bytes(title: str, draft_content: str, disclaimer: str) -> b
 	max_width = width - left_margin - right_margin
 
 	y = height - top_margin
-	pdf.setFont("Helvetica-Bold", 14)
-	pdf.drawString(left_margin, y, clean_title[:120])
-	y -= 10 * reportlab_units.mm
 
-	pdf.setFont("Helvetica", 11)
-	for raw in _normalize_lines(clean_content):
-		line = raw or " "
-		segments = []
-		current = ""
-		for word in line.split(" "):
-			candidate = (current + " " + word).strip()
-			if pdf.stringWidth(candidate, "Helvetica", 11) <= max_width:
-				current = candidate
-			else:
-				if current:
-					segments.append(current)
-				current = word
-		if current:
-			segments.append(current)
-		if not segments:
-			segments = [""]
+	def draw_lines(text: str, font: str, size: int, gap: float) -> None:
+		nonlocal y
+		pdf.setFont(font, size)
 
-		for segment in segments:
-			if y <= bottom_margin + 24 * reportlab_units.mm:
+		def draw_line(line: str) -> None:
+			nonlocal y
+			if y <= bottom_margin:
 				pdf.showPage()
 				y = height - top_margin
-				pdf.setFont("Helvetica", 11)
-			pdf.drawString(left_margin, y, segment)
-			y -= 5.5 * reportlab_units.mm
+				pdf.setFont(font, size)
+			pdf.drawString(left_margin, y, line)
+			y -= gap
 
+		for raw in _normalize_lines(text):
+			remaining = raw
+			while pdf.stringWidth(remaining, font, size) > max_width:
+				limit = 1
+				while pdf.stringWidth(remaining[:limit + 1], font, size) <= max_width:
+					limit += 1
+				boundary = remaining.rfind(" ", 0, limit + 1)
+				cut = boundary if boundary > 0 else limit
+				draw_line(remaining[:cut])
+				remaining = remaining[cut:].lstrip()
+			draw_line(remaining)
+
+	draw_lines(clean_title, "Helvetica-Bold", 14, 7 * reportlab_units.mm)
 	y -= 3 * reportlab_units.mm
-	if y <= bottom_margin + 12 * reportlab_units.mm:
-		pdf.showPage()
-		y = height - top_margin
-
-	pdf.setFont("Helvetica-Oblique", 9)
-	for line in _normalize_lines(clean_disclaimer):
-		if y <= bottom_margin:
-			pdf.showPage()
-			y = height - top_margin
-			pdf.setFont("Helvetica-Oblique", 9)
-		pdf.drawString(left_margin, y, line[:180])
-		y -= 4.6 * reportlab_units.mm
+	draw_lines(clean_content, "Helvetica", 11, 5.5 * reportlab_units.mm)
+	y -= 3 * reportlab_units.mm
+	draw_lines(clean_disclaimer, "Helvetica-Oblique", 9, 4.6 * reportlab_units.mm)
 
 	pdf.save()
 	buffer.seek(0)

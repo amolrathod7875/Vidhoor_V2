@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import os
 import smtplib
+import ssl
 from email.message import EmailMessage
+
+from services.egress_policy import DataClass, Destination, is_allowed
 
 
 def send_legal_draft_email(
@@ -24,8 +27,9 @@ def send_legal_draft_email(
 	smtp_username = os.environ.get("SMTP_USERNAME", "").strip()
 	smtp_password = os.environ.get("SMTP_PASSWORD", "").strip()
 	smtp_from_email = os.environ.get("SMTP_FROM_EMAIL", smtp_username).strip()
-	smtp_use_tls = os.environ.get("SMTP_USE_TLS", "true").strip().lower() in {"1", "true", "yes", "on"}
 
+	if not is_allowed(Destination.EMAIL, DataClass.CONFIDENTIAL):
+		return False, "Email delivery is disabled. Download the draft instead."
 	if not smtp_host or not smtp_from_email:
 		return (
 			False,
@@ -52,11 +56,10 @@ def send_legal_draft_email(
 
 	try:
 		with smtplib.SMTP(smtp_host, smtp_port, timeout=20) as smtp:
-			if smtp_use_tls:
-				smtp.starttls()
+			smtp.starttls(context=ssl.create_default_context())
 			if smtp_username and smtp_password:
 				smtp.login(smtp_username, smtp_password)
 			smtp.send_message(msg)
 		return True, "Draft sent to your email."
-	except Exception as exc:
-		return False, f"Email delivery failed: {exc}"
+	except (OSError, smtplib.SMTPException):
+		return False, "Email delivery failed."

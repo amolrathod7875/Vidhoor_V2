@@ -1,0 +1,60 @@
+{
+  "dataset": "synthetic-contract-v1",
+  "cases": [
+    {
+      "id": "exact-citation",
+      "expected_status": "grounded",
+      "language": "en",
+      "expected_evidence": [
+        {
+          "act": "Synthetic Procedure Act",
+          "reference": "7(2)",
+          "version": "synthetic-v1"
+        }
+      ]
+    },
+    {
+      "id": "missing-evidence",
+      "expected_status": "insufficient_evidence",
+      "language": "hi"
+    },
+    {
+      "id": "index-unavailable",
+      "expected_status": "retrieval_unavailable",
+      "language": "mr"
+    },
+    {
+      "id": "judge-unavailable",
+      "expected_status": "verification_unavailable",
+      "language": "en"
+    }
+  ],
+  "responses": {
+    "exact-citation": {
+      "response": "Synthetic answer for a contract check.",
+      "legal_status": "grounded",
+      "citations": [
+        {
+          "title": "Synthetic Procedure Act",
+          "section": "7(2)",
+          "version": "synthetic-v1"
+        }
+      ]
+    },
+    "missing-evidence": {
+      "response": "परीक्षण के स्रोतों में पर्याप्त जानकारी नहीं मिली।",
+      "legal_status": "insufficient_evidence",
+      "citations": []
+    },
+    "index-unavailable": {
+      "response": "चाचणीसाठीचा स्रोत निर्देशांक उपलब्ध नाही.",
+      "legal_status": "retrieval_unavailable",
+      "citations": []
+    },
+    "judge-unavailable": {
+      "response": "Synthetic verification could not be completed.",
+      "legal_status": "verification_unavailable",
+      "citations": []
+    }
+  }
+}

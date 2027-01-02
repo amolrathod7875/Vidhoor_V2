@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { MessageSquare, ArrowLeft } from "lucide-react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+
+import { apiBaseUrl } from "@/lib/backendUrl";
 
 interface SharedMessage {
   role: "user" | "assistant";
@@ -11,29 +11,12 @@ interface SharedMessage {
 }
 
 interface SharedSessionResponse {
-  session_id: string;
   title: string;
   messages: SharedMessage[];
-  created_at: string;
-  updated_at: string;
+  expires_at: string;
 }
 
-const resolveApiBaseUrl = (): string => {
-  const configured = String(import.meta.env.VITE_API_BASE_URL || "").trim();
-  if (configured) {
-    return configured.replace(/\/$/, "").replace(/\/api$/i, "");
-  }
-
-  const host = String(window.location.hostname || "").toLowerCase();
-  const isLocalHost = host === "localhost" || host === "127.0.0.1";
-  if (isLocalHost) {
-    return "http://127.0.0.1:8001";
-  }
-
-  return String(window.location.origin || "").replace(/\/$/, "");
-};
-
-const API_BASE_URL = resolveApiBaseUrl();
+const API_BASE_URL = apiBaseUrl();
 
 const SharedConversation = () => {
   const { shareId } = useParams<{ shareId: string }>();
@@ -74,18 +57,18 @@ const SharedConversation = () => {
     void loadSharedSession();
   }, [shareId]);
 
-  const updatedLabel = useMemo(() => {
-    if (!payload?.updated_at) {
+  const expiryLabel = useMemo(() => {
+    if (!payload?.expires_at) {
       return "";
     }
 
-    const timestamp = new Date(payload.updated_at);
+    const timestamp = new Date(payload.expires_at);
     if (Number.isNaN(timestamp.getTime())) {
       return "";
     }
 
     return timestamp.toLocaleString();
-  }, [payload?.updated_at]);
+  }, [payload?.expires_at]);
 
   if (loading) {
     return (
@@ -124,8 +107,8 @@ const SharedConversation = () => {
             </div>
             <div>
               <h1 className="text-xl font-semibold text-slate-900">{payload?.title || "Shared Conversation"}</h1>
-              {updatedLabel ? (
-                <p className="mt-1 text-xs text-slate-500">Last updated: {updatedLabel}</p>
+              {expiryLabel ? (
+                <p className="mt-1 text-xs text-slate-500">Link expires: {expiryLabel}</p>
               ) : null}
             </div>
           </div>
@@ -146,54 +129,7 @@ const SharedConversation = () => {
                 <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
                   {isUser ? "User" : "Vidhoor"}
                 </p>
-                <div className="prose prose-sm max-w-none text-slate-800 prose-p:my-2 prose-headings:my-2 prose-ul:my-2 prose-ol:my-2 prose-li:my-1">
-                  <ReactMarkdown
-                    remarkPlugins={[remarkGfm]}
-                    components={{
-                      a: ({ node, href, ...props }) => (
-                        <a
-                          href={href}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-blue-700 underline underline-offset-2 hover:text-blue-800"
-                          {...props}
-                        />
-                      ),
-                      h1: ({ node, ...props }) => (
-                        <h1 className="text-xl font-bold leading-snug" {...props} />
-                      ),
-                      h2: ({ node, ...props }) => (
-                        <h2 className="text-lg font-bold leading-snug" {...props} />
-                      ),
-                      h3: ({ node, ...props }) => (
-                        <h3 className="text-base font-semibold leading-snug" {...props} />
-                      ),
-                      p: ({ node, ...props }) => (
-                        <p className="whitespace-pre-wrap text-sm leading-6 text-slate-800" {...props} />
-                      ),
-                      table: ({ node, ...props }) => (
-                        <div className="my-3 overflow-x-auto">
-                          <table className="w-full border-collapse text-left text-sm" {...props} />
-                        </div>
-                      ),
-                      thead: ({ node, ...props }) => (
-                        <thead className="border-b border-slate-300" {...props} />
-                      ),
-                      tbody: ({ node, ...props }) => <tbody {...props} />,
-                      tr: ({ node, ...props }) => (
-                        <tr className="border-b border-slate-300" {...props} />
-                      ),
-                      th: ({ node, ...props }) => (
-                        <th className="px-3 py-3 text-base font-semibold text-slate-900 align-top" {...props} />
-                      ),
-                      td: ({ node, ...props }) => (
-                        <td className="px-3 py-4 text-base leading-7 text-slate-800 align-top" {...props} />
-                      ),
-                    }}
-                  >
-                    {message.content}
-                  </ReactMarkdown>
-                </div>
+                <p className="whitespace-pre-wrap break-words text-sm leading-6 text-slate-800">{message.content}</p>
               </div>
             );
           })}

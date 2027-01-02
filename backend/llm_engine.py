@@ -11,10 +11,13 @@ import os
 import re
 from importlib import import_module
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
+
+from services.egress_policy import guard_chat_model
 
 try:
     from dotenv import load_dotenv
@@ -45,10 +48,13 @@ def _load_chat_groq() -> Any:
         return getattr(import_module("langchain_groq.chat_models"), "ChatGroq")
 
 
+LEGAL_MODEL = "openai/gpt-oss-120b"
+
+
 class LLMEngine:
 	"""Generate legal responses from retrieved context using Groq LLM."""
 
-	def __init__(self, model: str = "openai/gpt-oss-120b") -> None:
+	def __init__(self, model: str = LEGAL_MODEL) -> None:
 		"""Initialize ChatGroq model.
 
 		Args:
@@ -75,19 +81,16 @@ class LLMEngine:
 		self._api_base_explicit = bool(self._api_base)
 		if not self._api_base:
 			self._api_base = "https://api.groq.com/openai/v1"
-		self._log_llm_env_snapshot()
 		self._model_candidates = self._build_model_candidates(model)
-		self._active_model = self._model_candidates[0]
-
+		self._primary_model = self._model_candidates[0]
+		self._models = {}
+		self._models_lock = Lock()
 		try:
-			self.llm = self._create_llm(self._active_model)
+			self._model_runnable(self._primary_model)
+			self.legal_llm = self._model_runnable(LEGAL_MODEL)
 		except ImportError as exc:
-			logger.exception("langchain-groq package import failed")
-			raise RuntimeError(
-				"langchain-groq is not installed or importable in this environment"
-			) from exc
+			raise RuntimeError("langchain-groq is not importable in this environment") from exc
 		except Exception as exc:
-			logger.exception("Failed to initialize ChatGroq model")
 			raise RuntimeError("Unable to initialize Groq chat model") from exc
 
 		# Strict grounding prompt for legal safety and hallucination control.
@@ -140,7 +143,7 @@ class LLMEngine:
 			]
 		)
 
-		self.chain = self.prompt | self.llm | StrOutputParser()
+		self.chain = self.prompt | self.legal_llm | StrOutputParser()
 
 		self.general_prompt = ChatPromptTemplate.from_messages(
 			[
@@ -160,7 +163,7 @@ class LLMEngine:
 			]
 		)
 
-		self.general_chain = self.general_prompt | self.llm | StrOutputParser()
+		self.critical_general_chain = self.general_prompt | self.legal_llm | StrOutputParser()
 
 		self.title_prompt = ChatPromptTemplate.from_messages(
 			[
@@ -183,7 +186,6 @@ class LLMEngine:
 			]
 		)
 
-		self.title_chain = self.title_prompt | self.llm | StrOutputParser()
 
 		self.follow_up_prompt = ChatPromptTemplate.from_messages(
 			[
@@ -207,7 +209,6 @@ class LLMEngine:
 			]
 		)
 
-		self.follow_up_chain = self.follow_up_prompt | self.llm | StrOutputParser()
 
 		self.enhance_prompt = ChatPromptTemplate.from_messages(
 			[
@@ -238,7 +239,6 @@ class LLMEngine:
 			]
 		)
 
-		self.enhance_chain = self.enhance_prompt | self.llm | StrOutputParser()
 
 	@staticmethod
 	def _build_model_candidates(primary_model: str) -> list[str]:
@@ -283,21 +283,34 @@ class LLMEngine:
 			except (ValueError, TypeError):
 				pass
 
-		llm = ChatGroq(**kwargs)
-		client = getattr(llm, "client", None) or getattr(llm, "root_client", None)
-		client_base = getattr(client, "base_url", None)
-		logger.warning("ChatGroq client base: %s", client_base)
-		return llm
+		return ChatGroq(**kwargs)
 
-	def _switch_model(self, model_name: str) -> None:
-		"""Switch active model and rebuild runnable chain."""
-		self.llm = self._create_llm(model_name)
-		self.chain = self.prompt | self.llm | StrOutputParser()
-		self.general_chain = self.general_prompt | self.llm | StrOutputParser()
-		self.title_chain = self.title_prompt | self.llm | StrOutputParser()
-		self.follow_up_chain = self.follow_up_prompt | self.llm | StrOutputParser()
-		self.enhance_chain = self.enhance_prompt | self.llm | StrOutputParser()
-		self._active_model = model_name
+	def _model_runnable(self, model_name: str):
+		with self._models_lock:
+			if model_name not in self._models:
+				self._models[model_name] = guard_chat_model(self._create_llm(model_name))
+			return self._models[model_name]
+
+	def _invoke_noncritical(self, prompt: ChatPromptTemplate, payload: dict[str, Any]) -> str:
+		last_error = None
+		for model_name in self._model_candidates:
+			try:
+				model = self._model_runnable(model_name)
+			except Exception as exc:
+				last_error = exc
+				continue
+			try:
+				return (prompt | model | StrOutputParser()).invoke(payload)
+			except Exception as exc:
+				message = str(exc).lower()
+				if (
+					"model_not_found" in message or "does not exist" in message
+					or (groq and isinstance(exc, groq.RateLimitError))
+				):
+					last_error = exc
+					continue
+				raise RuntimeError("Model generation failed") from exc
+		raise RuntimeError("Configured models unavailable") from last_error
 
 	@staticmethod
 	def _load_environment() -> None:
@@ -308,19 +321,6 @@ class LLMEngine:
 		env_path = Path(__file__).resolve().parent / ".env"
 		if env_path.exists():
 			load_dotenv(dotenv_path=env_path, override=False)
-
-	@staticmethod
-	def _log_llm_env_snapshot() -> None:
-		"""Log non-sensitive LLM env snapshot for debugging."""
-		api_key = os.environ.get("GROQ_API_KEY", "")
-		logger.warning("GROQ_API_KEY is %s", "set" if api_key else "missing")
-		logger.warning(
-			"Groq API base resolved: %s",
-			os.environ.get("GROQ_API_BASE")
-			or os.environ.get("GROQ_API_URL")
-			or os.environ.get("GROQ_BASE_URL")
-			or "https://api.groq.com/openai/v1",
-		)
 
 	@staticmethod
 	def _enforce_subheading_bullets(markdown_text: str) -> str:
@@ -483,70 +483,32 @@ class LLMEngine:
 			else "No legal context was retrieved."
 		)
 
-		last_error: Exception | None = None
-		for model_name in self._model_candidates:
-			if model_name != self._active_model:
-				try:
-					self._switch_model(model_name)
-				except Exception as exc:
-					last_error = exc
-					continue
+		try:
+			raw_response = self.chain.invoke({"query": masked_query, "context": context_text})
+		except Exception as exc:
+			raise RuntimeError("Failed to generate legal response") from exc
+		normalized_response = self._enforce_subheading_bullets(raw_response)
+		normalized_response = self._bold_legal_labels(normalized_response)
+		answer = self._normalize_summary_table(normalized_response)
+		if not answer.strip():
+			raise RuntimeError("Legal response was empty")
+		return answer
 
-			try:
-				raw_response = self.chain.invoke(
-					{
-						"query": masked_query,
-						"context": context_text,
-					}
-				)
-				normalized_response = self._enforce_subheading_bullets(str(raw_response))
-				normalized_response = self._bold_legal_labels(normalized_response)
-				return self._normalize_summary_table(normalized_response)
-			except Exception as exc:
-				last_error = exc
-				error_text = str(exc).lower()
-				if "model_not_found" in error_text or "does not exist" in error_text:
-					logger.warning("Model '%s' unavailable, trying fallback", model_name)
-					continue
-				if groq and isinstance(exc, groq.RateLimitError):
-					logger.warning("Rate limited on model '%s', trying fallback", model_name)
-					continue
-				logger.exception("LLM provider generation failed")
-				raise RuntimeError("Failed to generate legal response") from exc
-
-		logger.exception("All configured model aliases failed")
-		raise RuntimeError("Failed to generate legal response") from last_error
-
-	def generate_general_response(self, masked_query: str) -> str:
+	def generate_general_response(self, masked_query: str, *, critical: bool = False) -> str:
 		"""Generate a general-purpose response without retrieval context."""
 		if not masked_query or not masked_query.strip():
 			raise ValueError("masked_query cannot be empty")
 
-		last_error: Exception | None = None
-		for model_name in self._model_candidates:
-			if model_name != self._active_model:
-				try:
-					self._switch_model(model_name)
-				except Exception as exc:
-					last_error = exc
-					continue
-
+		if critical:
 			try:
-				return self.general_chain.invoke({"query": masked_query})
+				answer = self.critical_general_chain.invoke({"query": masked_query})
 			except Exception as exc:
-				last_error = exc
-				error_text = str(exc).lower()
-				if "model_not_found" in error_text or "does not exist" in error_text:
-					logger.warning("Model '%s' unavailable, trying fallback", model_name)
-					continue
-				if groq and isinstance(exc, groq.RateLimitError):
-					logger.warning("Rate limited on model '%s', trying fallback", model_name)
-					continue
-				logger.exception("LLM provider generation failed for general response")
-				raise RuntimeError("Failed to generate general response") from exc
+				raise RuntimeError("Critical legal generation failed") from exc
+			if not answer.strip():
+				raise RuntimeError("Critical legal response was empty")
+			return answer
 
-		logger.exception("All configured model aliases failed")
-		raise RuntimeError("Failed to generate general response") from last_error
+		return self._invoke_noncritical(self.general_prompt, {"query": masked_query})
 
 	def generate_enhanced_prompt(self, raw_prompt: str, dialect: str = "legal") -> str:
 		"""Rewrite a raw user prompt into a structured, optimized prompt.
@@ -565,37 +527,10 @@ class LLMEngine:
 		if not raw_prompt or not raw_prompt.strip():
 			raise ValueError("raw_prompt cannot be empty")
 
-		last_error: Exception | None = None
-		for model_name in self._model_candidates:
-			if model_name != self._active_model:
-				try:
-					self._switch_model(model_name)
-				except Exception as exc:
-					last_error = exc
-					continue
-
-			try:
-				raw_response = self.enhance_chain.invoke(
-					{
-						"raw_prompt": raw_prompt,
-						"dialect": dialect,
-					}
-				)
-				return self._sanitize_enhanced_prompt(str(raw_response), raw_prompt)
-			except Exception as exc:
-				last_error = exc
-				error_text = str(exc).lower()
-				if "model_not_found" in error_text or "does not exist" in error_text:
-					logger.warning("Model '%s' unavailable, trying fallback", model_name)
-					continue
-				if groq and isinstance(exc, groq.RateLimitError):
-					logger.warning("Rate limited on model '%s', trying fallback", model_name)
-					continue
-				logger.exception("LLM provider enhancement failed")
-				raise RuntimeError("Failed to enhance prompt") from exc
-
-		logger.exception("All configured model aliases failed for enhancement")
-		raise RuntimeError("Failed to enhance prompt") from last_error
+		raw_response = self._invoke_noncritical(
+			self.enhance_prompt, {"raw_prompt": raw_prompt, "dialect": dialect},
+		)
+		return self._sanitize_enhanced_prompt(raw_response, raw_prompt)
 
 	@staticmethod
 	def _sanitize_enhanced_prompt(enhanced_text: str, raw_prompt: str) -> str:
@@ -645,41 +580,14 @@ class LLMEngine:
 		if not seed_title:
 			seed_title = "New Chat"
 
-		last_error: Exception | None = None
-		for model_name in self._model_candidates:
-			if model_name != self._active_model:
-				try:
-					self._switch_model(model_name)
-				except Exception as exc:
-					last_error = exc
-					continue
-
-			try:
-				raw = self.title_chain.invoke(
-					{
-						"user_message": user_message,
-						"assistant_message": assistant_message,
-					}
-				)
-				title = " ".join(str(raw).split()).strip(" \t\n\r\"'`-:,.!?")
-				if not title:
-					return seed_title
-				return title[:120]
-			except Exception as exc:
-				last_error = exc
-				error_text = str(exc).lower()
-				if "model_not_found" in error_text or "does not exist" in error_text:
-					logger.warning("Model '%s' unavailable, trying fallback", model_name)
-					continue
-				if groq and isinstance(exc, groq.RateLimitError):
-					logger.warning("Rate limited on model '%s', trying fallback", model_name)
-					continue
-				logger.warning("Failed to generate session title, falling back", exc_info=True)
-				break
-
-		if last_error:
-			logger.info("Using fallback title because model invocation failed: %s", last_error)
-		return seed_title
+		try:
+			raw = self._invoke_noncritical(
+				self.title_prompt, {"user_message": user_message, "assistant_message": assistant_message},
+			)
+		except RuntimeError:
+			return seed_title
+		title = " ".join(raw.split()).strip(" \t\n\r\"'" + chr(96) + "-:,.!?")
+		return title[:120] if title else seed_title
 
 	def generate_follow_up_questions(
 		self,
@@ -695,39 +603,13 @@ class LLMEngine:
 
 		target_count = max(1, min(int(max_count or 5), 5))
 
-		last_error: Exception | None = None
-		for model_name in self._model_candidates:
-			if model_name != self._active_model:
-				try:
-					self._switch_model(model_name)
-				except Exception as exc:
-					last_error = exc
-					continue
-
-			try:
-				raw = self.follow_up_chain.invoke(
-					{
-						"query": query,
-						"answer": answer[:5000],
-						"max_count": target_count,
-					}
-				)
-				return self._normalize_follow_ups(str(raw), target_count)
-			except Exception as exc:
-				last_error = exc
-				error_text = str(exc).lower()
-				if "model_not_found" in error_text or "does not exist" in error_text:
-					logger.warning("Model '%s' unavailable, trying fallback", model_name)
-					continue
-				if groq and isinstance(exc, groq.RateLimitError):
-					logger.warning("Rate limited on model '%s', trying fallback", model_name)
-					continue
-				logger.warning("Failed to generate follow-up questions", exc_info=True)
-				break
-
-		if last_error:
-			logger.info("Using fallback follow-up parsing after model failure: %s", last_error)
-		return []
+		try:
+			raw = self._invoke_noncritical(
+				self.follow_up_prompt, {"query": query, "answer": answer[:5000], "max_count": target_count},
+			)
+		except RuntimeError:
+			return []
+		return self._normalize_follow_ups(raw, target_count)
 
 	@staticmethod
 	def _normalize_follow_ups(raw_text: str, max_count: int) -> list[str]:

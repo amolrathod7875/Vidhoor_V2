@@ -1,19 +1,17 @@
 import grpc_stubs  # noqa: F401 — sets up DLL stubs for grpc/oracledb on restricted Windows
 from fastapi import FastAPI, HTTPException, Header, Depends, UploadFile, File, Form, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
-from typing import Any, Optional
-import base64
-import hashlib
-import hmac
+from threading import Lock
+from typing import Annotated, Any, Literal, Optional
 import json
 import logging
 import os
 import re
-import time
-from datetime import datetime
+from collections import Counter
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
@@ -21,27 +19,65 @@ import uvicorn
 import firebase_admin
 from firebase_admin import auth as firebase_auth, credentials as firebase_credentials
 
+from chat_persistence import SessionOwnershipError
 from database import get_chat_repo
 from llm_engine import LLMEngine
+from legal_status import (
+    INSUFFICIENT_EVIDENCE,
+    RETRIEVAL_UNAVAILABLE,
+    VERIFICATION_UNAVAILABLE,
+    LegalStatus,
+    RetrievalUnavailable,
+)
 from agentic_rag import AgenticRagConfig, AgenticRagHelpers, AgenticRagRunner
-from pii_vault import PIIVault
+from pii_vault import PIIContext, PIIVault, UnresolvedPlaceholderError
 from services.legal_reranker import is_reranker_enabled, rerank_candidates
+from services.approvals import ApprovalError, ApprovalRegistry
 from services.draft_mailer import send_legal_draft_email
-from services.draft_exporter import render_draft_docx_bytes, render_draft_pdf_bytes
-from services.ocr_vision import VisionOCRService
+from services.share_snapshots import SHARE_TTL_SECONDS, ShareService, preview as share_preview
+from services.draft_exporter import UnsupportedDraftPdfText, render_draft_docx_bytes, render_draft_pdf_bytes
+from services.egress_policy import (
+    DataClass,
+    Destination,
+    EgressDenied,
+    is_allowed,
+    public_search_query,
+    require as require_egress,
+)
+from services.ocr_vision import DocumentUnreadable, VisionOCRService
+from services.public_corpus import PUBLIC_CORPUS, PublicCorpusFiles, list_public_files
 from services.translate_helsinki import translate_pages_to_english
 from services.indian_kanoon_live import fetch_indian_kanoon_case_links
 
 logger = logging.getLogger(__name__)
 
 # Initialize FastAPI app
-app = FastAPI(title="Vidhoor Legal Copilot API")
+app = FastAPI(
+    title="Vidhoor Legal Copilot API", docs_url=None, redoc_url=None, openapi_url=None,
+)
 
 _BASE_DIR = Path(__file__).resolve().parent
-_LEGAL_DOCS_DIR = _BASE_DIR / "data"
+_LEGAL_DOCS_DIR = PUBLIC_CORPUS
+_MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+_FIR_ANALYSIS_CHAR_LIMIT = 20_000
 
-if _LEGAL_DOCS_DIR.exists() and _LEGAL_DOCS_DIR.is_dir():
-    app.mount("/legal", StaticFiles(directory=str(_LEGAL_DOCS_DIR)), name="legal")
+app.mount("/legal", PublicCorpusFiles(_LEGAL_DOCS_DIR), name="legal")
+
+
+@app.exception_handler(EgressDenied)
+async def _egress_denied(request: Request, exc: EgressDenied) -> JSONResponse:
+    return JSONResponse(
+        status_code=403,
+        content={"detail": "This processing is not approved on this server. Nothing was sent to an external provider."},
+    )
+
+
+@app.exception_handler(UnresolvedPlaceholderError)
+async def _unresolved_placeholder(request: Request, exc: UnresolvedPlaceholderError) -> JSONResponse:
+    return JSONResponse(
+        status_code=502,
+        content={"detail": "The response was withheld because it referred to an identity that could not be verified. Please try again."},
+    )
 
 # VERY IMPORTANT: Configure CORS so your React frontend can talk to this backend
 DEFAULT_CORS_ORIGINS = [
@@ -68,7 +104,7 @@ def _build_cors_allowed_origins() -> list[str]:
 
 
 cors_allowed_origins = _build_cors_allowed_origins()
-cors_allow_origin_regex = os.getenv("CORS_ALLOW_ORIGIN_REGEX", r"https://.*\.vercel\.app")
+cors_allow_origin_regex = os.getenv("CORS_ALLOW_ORIGIN_REGEX", "").strip() or None
 
 app.add_middleware(
     CORSMiddleware,
@@ -116,6 +152,7 @@ class Citation(BaseModel):
 
 class ChatResponse(BaseModel):
     response: str
+    legal_status: LegalStatus | None = None
     session_id: str
     masked_entities: dict # We will send back the PII map just in case the frontend needs it
     citations: list[Citation] = []
@@ -127,10 +164,12 @@ class OCRPageResult(BaseModel):
     page: int
     detected_language: str
     text_en: str
+    translation_status: Literal["english_source", "translated", "original_retained"]
 
 
 class OCRAnalyzeResponse(BaseModel):
     response: str
+    legal_status: LegalStatus
     summary: str
     extracted_pages: list[OCRPageResult]
     citations: list[Citation] = []
@@ -200,19 +239,44 @@ class SessionShareCreateResponse(BaseModel):
     expires_at: Optional[str] = None
 
 
-class SharedSessionPayload(BaseModel):
-    session_id: str
-    title: str
-    messages: list[SessionMessage]
+class ApprovalRequest(BaseModel):
+    approval_id: str = Field(default="", max_length=128)
+
+
+class SharedMessage(BaseModel):
+    role: str
+    content: str
     created_at: str
-    updated_at: str
+
+
+class SharedSessionPayload(BaseModel):
+    title: str
+    messages: list[SharedMessage]
+    expires_at: str
+
+
+class SessionSharePreview(BaseModel):
+    approval_id: str
+    title: str
+    messages: list[SharedMessage]
+
+
+class DraftDeliveryPreview(BaseModel):
+    approval_id: str
+    recipient_email: str
+    subject: str
+    draft_title: str
+    draft_content: str
+    disclaimer: str
 
 
 class DraftGenerateRequest(BaseModel):
     application_type: str = "bail_application"
-    case_facts: str
+    case_facts: str = Field(max_length=12000)
     session_id: Optional[str] = None
-    auto_email_to_user: bool = True
+    is_temporary_chat: bool = False
+    # Accepted for compatibility. A draft is never emailed before its owner has read it.
+    auto_email_to_user: bool = False
 
 
 class DraftGenerateResponse(BaseModel):
@@ -226,7 +290,7 @@ class DraftGenerateResponse(BaseModel):
     email_message: str = ""
 
 
-class DraftEmailRequest(BaseModel):
+class DraftEmailRequest(ApprovalRequest):
     recipient_email: str | None = None
 
 
@@ -287,9 +351,9 @@ _qdrant_manager: Optional[Any] = None
 _llm_engine: Optional[LLMEngine] = None
 _pii_vault: Optional[PIIVault] = None
 _ocr_service: Optional[VisionOCRService] = None
-_firebase_auth_initialized: bool = False
+_firebase_init_lock = Lock()
 
-_SHARE_TOKEN_TTL_SECONDS = 60 * 60 * 24 * 30  # 30 days
+_approvals = ApprovalRegistry()
 
 
 LEGAL_QUERY_KEYWORDS = {
@@ -381,8 +445,6 @@ OFFENCE_GUIDANCE_RULES: list[dict[str, Any]] = [
             r"\bvehicle theft\b",
             r"\btheft\b",
             r"\bstolen\b",
-            r"\bmotorcycle\b",
-            r"\bcar\b",
             r"\bचोरी\b",
         ],
         "act": "Bharatiya Nyaya Sanhita (BNS)",
@@ -459,7 +521,7 @@ def _build_legal_draft_prompt(
         "Generate a practical draft document in formal legal style, using placeholders where facts are missing. "
         "Never claim filing has happened. Do not fabricate case numbers, dates, or addresses.\n\n"
         f"Draft type: {app_label}\n"
-        f"Case facts from user:\n{case_facts_masked[:12000]}\n\n"
+        f"Case facts from user:\n{case_facts_masked}\n\n"
         f"Recent conversation context (optional):\n{session_context_masked[:6000]}\n\n"
         f"{bailable_note}\n\n"
         "Output markdown with this structure:\n"
@@ -540,16 +602,11 @@ def get_qdrant_manager() -> Any:
                 grpc_port=grpc_port,
                 collection_name=collection,
                 prefer_grpc=prefer_grpc,
-            )
-            logger.info(
-                "Qdrant manager initialized: %s:%s (gRPC=%s, collection=%s)",
-                host,
-                port,
-                grpc_port,
-                collection,
+                cloud_url=os.environ.get("QDRANT_URL", "").strip() or None,
+                api_key=os.environ.get("QDRANT_API_KEY", "").strip() or None,
             )
         except Exception as exc:
-            logger.warning("Qdrant manager initialization failed: %s", exc)
+            logger.warning("Vector storage initialization failed (%s)", type(exc).__name__)
             _qdrant_manager = None
     return _qdrant_manager
 
@@ -579,6 +636,20 @@ def get_pii_vault() -> PIIVault:
     if _pii_vault is None:
         _pii_vault = PIIVault()
     return _pii_vault
+
+
+def _require_confidential_processing(*, temporary: bool = False) -> None:
+    """Stop before any document or case facts are read by a provider."""
+    require_egress(Destination.LLM, DataClass.CONFIDENTIAL, temporary=temporary)
+    if not get_pii_vault().detection_ready:
+        raise EgressDenied("Full PII detection is unavailable")
+
+
+def _restore_title(context: PIIContext, title: str) -> str | None:
+    try:
+        return context.restore(title)
+    except UnresolvedPlaceholderError:
+        return None
 
 
 def get_ocr_service() -> VisionOCRService:
@@ -726,7 +797,7 @@ def _is_recent_case_query(query: str) -> bool:
     if not normalized:
         return False
 
-    if any(hint in normalized for hint in RECENT_CASE_HINTS):
+    if any(re.search(rf"\b{re.escape(hint)}\b", normalized) for hint in RECENT_CASE_HINTS):
         return True
 
     current_year = datetime.now().year
@@ -1058,103 +1129,16 @@ def _derive_legal_source_base_url(request: Request | None = None) -> str:
     return ""
 
 
-def _derive_app_public_base_url(request: Request | None = None) -> str:
-    """Resolve public app base URL for user-facing links."""
+def _derive_app_public_base_url() -> str:
     configured = os.environ.get("APP_PUBLIC_BASE_URL", "").strip().rstrip("/")
-    if configured:
+    parsed = urlsplit(configured)
+    if parsed.path or parsed.query or parsed.fragment or parsed.username or parsed.password:
+        return ""
+    if parsed.hostname and (parsed.scheme == "https" or (
+        parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+    )):
         return configured
-
-    def _normalize_origin(value: str | None) -> str:
-        candidate = str(value or "").strip().rstrip("/")
-        if not _is_http_url(candidate):
-            return ""
-        parsed = urlsplit(candidate)
-        if not parsed.scheme or not parsed.netloc:
-            return ""
-        return f"{parsed.scheme}://{parsed.netloc}"
-
-    if request:
-        frontend_origin = _normalize_origin(request.headers.get("x-frontend-origin"))
-        if frontend_origin:
-            return frontend_origin
-
-        origin = _normalize_origin(request.headers.get("origin"))
-        if origin:
-            return origin
-
-        referer = _normalize_origin(request.headers.get("referer"))
-        if referer:
-            return referer
-
-        return f"{request.url.scheme}://{request.url.netloc}"
-
     return ""
-
-
-def _get_share_signing_secret() -> bytes:
-    """Resolve HMAC secret used for share link signing."""
-    configured = os.environ.get("SHARE_LINK_SECRET", "").strip()
-    if configured:
-        return configured.encode("utf-8")
-
-    raise EnvironmentError("Missing SHARE_LINK_SECRET")
-
-
-def _create_share_id(user_id: str, session_id: str, ttl_seconds: int = _SHARE_TOKEN_TTL_SECONDS) -> str:
-    """Create signed, url-safe share identifier for one user session."""
-    now = int(time.time())
-    exp = now + max(60, int(ttl_seconds))
-    payload = {
-        "uid": str(user_id).strip(),
-        "sid": str(session_id).strip(),
-        "iat": now,
-        "exp": exp,
-    }
-    payload_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
-    payload_b64 = base64.urlsafe_b64encode(payload_json.encode("utf-8")).decode("ascii").rstrip("=")
-
-    secret = _get_share_signing_secret()
-    signature = hmac.new(secret, payload_b64.encode("ascii"), hashlib.sha256).digest()
-    sig_b64 = base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=")
-    return f"{payload_b64}.{sig_b64}"
-
-
-def _decode_share_id(share_id: str) -> dict[str, Any]:
-    """Validate and decode signed share identifier."""
-    token = str(share_id or "").strip()
-    if not token or "." not in token:
-        raise HTTPException(status_code=400, detail="Invalid share id")
-
-    payload_b64, sig_b64 = token.split(".", 1)
-    if not payload_b64 or not sig_b64:
-        raise HTTPException(status_code=400, detail="Invalid share id")
-
-    secret = _get_share_signing_secret()
-    expected_sig = hmac.new(secret, payload_b64.encode("ascii"), hashlib.sha256).digest()
-    expected_sig_b64 = base64.urlsafe_b64encode(expected_sig).decode("ascii").rstrip("=")
-    if not hmac.compare_digest(expected_sig_b64, sig_b64):
-        raise HTTPException(status_code=403, detail="Invalid share signature")
-
-    padded_payload = payload_b64 + "=" * ((4 - len(payload_b64) % 4) % 4)
-    try:
-        payload_raw = base64.urlsafe_b64decode(padded_payload.encode("ascii"))
-        payload = json.loads(payload_raw.decode("utf-8"))
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Malformed share payload: {exc}")
-
-    uid = str(payload.get("uid") or "").strip()
-    sid = str(payload.get("sid") or "").strip()
-    exp = int(payload.get("exp") or 0)
-    if not uid or not sid or not exp:
-        raise HTTPException(status_code=400, detail="Incomplete share payload")
-
-    if exp < int(time.time()):
-        raise HTTPException(status_code=410, detail="Share link expired")
-
-    payload["uid"] = uid
-    payload["sid"] = sid
-    payload["exp"] = exp
-    return payload
 
 
 def _is_local_source_url(value: str | None) -> bool:
@@ -1338,128 +1322,106 @@ def _fallback_follow_ups(query: str, citations: list[Citation]) -> list[str]:
     return normalized[:5]
 
 
-def _retrieve_legal_citations(masked_query: str, request: Request | None = None) -> tuple[list[Citation], Optional[float]]:
-    """Retrieve citation objects and overall confidence for a query."""
+def _retrieve_legal_citations(
+    masked_query: str,
+    request: Request | None = None,
+    *,
+    rerank: bool = False,
+) -> tuple[list[Citation], float | None]:
+    """Return empty evidence for a successful search with no usable matches."""
     act_filters = infer_act_filters(masked_query)
+    qdrant_manager = get_qdrant_manager()
+    if qdrant_manager is None:
+        raise RetrievalUnavailable("Legal source index is unavailable")
 
     raw_citations: list[dict[str, Any]] = []
     seen_citations: set[tuple[str, str]] = set()
-
-    qdrant_manager = get_qdrant_manager()
-    if qdrant_manager is not None:
-        for act_filter in act_filters:
-            retrieval = qdrant_manager.retrieve_context_with_metadata(
-                query_string=masked_query,
-                filter_status="active",
-                filter_act=act_filter,
-            )
-            for item in retrieval.get("citations", []):
-                citation_doc_id = str(item.get("doc_id") or "")
-                citation_snippet = str(item.get("snippet") or "")
-                citation_key = (citation_doc_id, citation_snippet.strip().lower())
-                if citation_key in seen_citations:
-                    continue
+    for act_filter in act_filters:
+        retrieval = qdrant_manager.retrieve_context_with_metadata(
+            query_string=masked_query,
+            filter_status="active",
+            filter_act=act_filter,
+        )
+        for item in retrieval.get("citations", []):
+            citation_key = (str(item.get("doc_id") or ""), str(item.get("snippet") or "").strip().lower())
+            if citation_key not in seen_citations:
                 seen_citations.add(citation_key)
                 raw_citations.append(item)
-    else:
-        logger.error("Qdrant retrieval backend is unavailable; cannot retrieve legal citations.")
+
+    if rerank:
+        raw_citations = rerank_candidates(query=masked_query, candidates=raw_citations)
 
     citations = [Citation(**item) for item in raw_citations]
     citations = [
         citation
         for citation in citations
-        if _citation_matches_allowed_acts(citation, act_filters)
+        if citation.snippet.strip() and _citation_matches_allowed_acts(citation, act_filters)
     ]
     citations.sort(key=lambda item: item.confidence, reverse=True)
     citations = _normalize_citation_links(citations[:8], request)
-
-    if not citations:
-        return [], None
-
-    overall_confidence = round(
-        sum(item.confidence for item in citations) / len(citations),
-        2,
-    )
-    return citations, overall_confidence
-
-def _decode_jwt_payload_unverified(token: str) -> dict[str, Any]:
-    """Decode JWT payload without signature verification (fallback only)."""
-    try:
-        parts = token.split(".")
-        if len(parts) != 3:
-            return {}
-        payload = parts[1]
-        payload += "=" * (-len(payload) % 4)
-        decoded = base64.urlsafe_b64decode(payload.encode("utf-8")).decode("utf-8")
-        data = json.loads(decoded)
-        if isinstance(data, dict):
-            return data
-    except Exception:
-        return {}
-    return {}
+    score = round(sum(item.confidence for item in citations) / len(citations), 2) if citations else None
+    return citations, score
 
 
 def _initialize_firebase_auth_if_configured() -> bool:
-    """Initialize firebase-admin if service account configuration exists."""
-    global _firebase_auth_initialized
-    if _firebase_auth_initialized:
-        return True
+    """Initialize the default Firebase Admin app without an emulator."""
+    if os.getenv("FIREBASE_AUTH_EMULATOR_HOST"):
+        return False
 
-    try:
-        if not firebase_admin._apps:
+    with _firebase_init_lock:
+        try:
+            firebase_admin.get_app()
+            return True
+        except ValueError:
+            pass
+
+        try:
             cred_path = (os.getenv("FIREBASE_SERVICE_ACCOUNT_PATH") or "").strip()
             if cred_path:
                 resolved = Path(cred_path)
                 if not resolved.is_absolute():
                     resolved = (_BASE_DIR / resolved).resolve()
-                if not resolved.exists():
-                    logger.warning("Firebase service account file not found at %s", resolved)
-                    return False
-                cred = firebase_credentials.Certificate(str(resolved))
-                firebase_admin.initialize_app(cred)
+                firebase_admin.initialize_app(firebase_credentials.Certificate(str(resolved)))
             else:
                 firebase_admin.initialize_app()
-
-        _firebase_auth_initialized = True
-        return True
-    except Exception as exc:
-        logger.warning("Firebase auth initialization skipped: %s", exc)
-        return False
+        except Exception:
+            logger.warning("Firebase authentication initialization failed")
+            return False
+    return True
 
 
-# --- Dependency to verify Firebase Auth Token ---
-async def verify_token(
-    authorization: str = Header(None),
-    x_user_email: str | None = Header(default=None, alias="X-User-Email"),
-):
-    if not authorization:
-        # For Guest Mode, we might not have a token
+def verify_optional_user(
+    authorization: Annotated[list[str] | None, Header()] = None,
+) -> dict[str, str] | None:
+    if authorization is None:
         return None
-    token_parts = authorization.split(" ")
-    if len(token_parts) != 2 or token_parts[0].lower() != "bearer":
-        raise HTTPException(status_code=401, detail="Invalid authorization header")
+    parts = authorization[0].split(" ") if len(authorization) == 1 else []
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1] or any(
+        char.isspace() or char == "," for char in parts[1]
+    ):
+        raise HTTPException(401, "Invalid authorization header", headers={"WWW-Authenticate": "Bearer"})
 
-    token = token_parts[1]
-    if not token:
-        raise HTTPException(status_code=401, detail="Missing bearer token")
+    if not _initialize_firebase_auth_if_configured():
+        raise HTTPException(503, "Authentication temporarily unavailable")
+    try:
+        claims = firebase_auth.verify_id_token(parts[1], check_revoked=True)
+    except (firebase_auth.InvalidIdTokenError, firebase_auth.UserDisabledError, firebase_auth.UserNotFoundError):
+        raise HTTPException(401, "Invalid bearer token", headers={"WWW-Authenticate": "Bearer"}) from None
+    except Exception:
+        logger.warning("Firebase authentication verification failed")
+        raise HTTPException(503, "Authentication temporarily unavailable") from None
 
-    if _initialize_firebase_auth_if_configured():
-        try:
-            decoded_token = firebase_auth.verify_id_token(token)
-            return {
-                "uid": str(decoded_token.get("uid") or decoded_token.get("sub") or "").strip(),
-                "email": str(decoded_token.get("email") or x_user_email or "").strip(),
-            }
-        except Exception as exc:
-            logger.warning("Firebase token verification failed, falling back to JWT payload decode: %s", exc)
+    uid = claims.get("uid") if isinstance(claims, dict) else None
+    if not isinstance(uid, str) or not uid.strip():
+        raise HTTPException(401, "Invalid bearer token", headers={"WWW-Authenticate": "Bearer"})
+    email = claims.get("email")
+    return {"uid": uid, "email": email.strip() if claims.get("email_verified") is True and isinstance(email, str) else ""}
 
-    payload = _decode_jwt_payload_unverified(token)
-    uid = str(payload.get("user_id") or payload.get("uid") or payload.get("sub") or "").strip()
-    email = str(payload.get("email") or x_user_email or "").strip()
-    if not uid:
-        raise HTTPException(status_code=401, detail="Invalid bearer token")
 
-    return {"uid": uid, "email": email}
+def require_user(user: Annotated[dict[str, str] | None, Depends(verify_optional_user)]) -> dict[str, str]:
+    if user is None:
+        raise HTTPException(401, "Authentication required", headers={"WWW-Authenticate": "Bearer"})
+    return user
 
 
 def get_required_user_id(user: dict[str, Any] | None) -> str:
@@ -1467,6 +1429,34 @@ def get_required_user_id(user: dict[str, Any] | None) -> str:
     if not user or not user.get("uid"):
         raise HTTPException(status_code=401, detail="Authentication required")
     return str(user["uid"])
+
+
+@contextmanager
+def _session_persistence(failure_message: str):
+    try:
+        yield get_chat_repo()
+    except SessionOwnershipError:
+        raise HTTPException(404, "Session not found") from None
+    except Exception:
+        logger.error("Chat persistence operation failed")
+        raise HTTPException(503, failure_message) from None
+
+
+def _record_delivery(chat_repo, user_id: str, draft_id: str, sent: bool, message: str) -> str:
+    try:
+        recorded = chat_repo.mark_draft_delivery(
+            user_id=user_id,
+            draft_id=draft_id,
+            delivery_status="sent" if sent else "email_failed",
+            last_delivery_error="" if sent else message,
+            emailed_at=sent,
+        )
+    except Exception:
+        recorded = False
+    if not recorded:
+        logger.error("Draft delivery status could not be recorded")
+        return f"{message} Delivery status could not be saved."
+    return message
 
 
 def _generate_document_grounded_response(
@@ -1492,7 +1482,7 @@ def _generate_document_grounded_response(
         f"User question:\n{masked_query}\n\n"
         "Answer in markdown with short headings and bullet points when useful."
     )
-    return llm_engine.generate_general_response(prompt)
+    return llm_engine.generate_general_response(prompt, critical=True)
 
 # --- Core API Endpoints ---
 
@@ -1506,32 +1496,19 @@ async def _log_active_chat_repo() -> None:
             type(repo).__name__,
         )
     except Exception as exc:  # pragma: no cover - best-effort diagnostics
-        logger.warning("Could not initialize chat-history repository at startup: %s", exc)
+        logger.warning("Could not initialize chat-history repository at startup (%s)", type(exc).__name__)
 
 
 @app.get("/")
 async def health_check():
-    qdrant_info = {"status": "not_configured"}
-    try:
-        qdrant_manager = get_qdrant_manager()
-        if qdrant_manager is not None:
-            qdrant_info = qdrant_manager.get_status()
-        else:
-            qdrant_info = {"status": "unavailable"}
-    except Exception as exc:
-        qdrant_info = {"status": f"error: {exc}"}
-
-    return {
-        "status": "Vidhoor Backend is live and waiting for legal queries.",
-        "qdrant": qdrant_info,
-    }
+    return {"status": "ok"}
 
 
 @app.post("/api/feedback", response_model=FeedbackResponse)
 async def submit_feedback(
     feedback: FeedbackRequest,
     request: Request,
-    user: dict | None = Depends(verify_token),
+    user: dict | None = Depends(verify_optional_user),
 ):
     """Accept feedback submissions from UI and persist them in Oracle DB."""
     feedback_id = str(uuid4())
@@ -1551,11 +1528,11 @@ async def submit_feedback(
             user_id=user_id,
             user_email=user_email,
         )
-    except Exception as exc:
-        logger.exception("Failed to store feedback in Oracle")
-        raise HTTPException(status_code=500, detail=f"Failed to submit feedback: {exc}") from exc
+    except Exception:
+        logger.error("Feedback persistence failed")
+        raise HTTPException(status_code=503, detail="Feedback could not be saved") from None
 
-    logger.info("Feedback submitted: id=%s, user_id=%s", feedback_id, user_id or "guest")
+    logger.info("Feedback submitted")
     return FeedbackResponse(
         accepted=True,
         feedback_id=feedback_id,
@@ -1566,7 +1543,7 @@ async def submit_feedback(
 @app.post("/api/prompt/enhance", response_model=PromptEnhanceResponse)
 async def enhance_user_prompt(
     request: PromptEnhanceRequest,
-    user: dict | None = Depends(verify_token),
+    user: dict | None = Depends(verify_optional_user),
 ):
     """Rewrite a raw user prompt into a structured, optimized prompt.
 
@@ -1581,175 +1558,109 @@ async def enhance_user_prompt(
     pii_vault = get_pii_vault()
     llm_engine = get_llm_engine()
 
-    masked, pii_map = pii_vault.mask_text(raw_prompt)
+    context = pii_vault.context()
+    masked = context.mask(raw_prompt)
 
     try:
-        enhanced_masked = llm_engine.generate_enhanced_prompt(masked, dialect=request.dialect)
+        enhanced = context.restore(llm_engine.generate_enhanced_prompt(masked, dialect=request.dialect))
     except Exception as exc:
-        logger.exception("Prompt enhancement failed: %s", exc)
+        logger.warning("Prompt enhancement failed (%s)", type(exc).__name__)
         return PromptEnhanceResponse(enhanced_prompt=raw_prompt, tokens_used=None)
 
-    enhanced = pii_vault.unmask_text(enhanced_masked, pii_map)
     return PromptEnhanceResponse(enhanced_prompt=enhanced, tokens_used=None)
 
 
 @app.post("/api/chat", response_model=ChatResponse)
-async def process_chat(chat_request: ChatRequest, request: Request, user: dict = Depends(verify_token)):
+async def process_chat(chat_request: ChatRequest, request: Request, user: dict | None = Depends(verify_optional_user)):
+    session_id = chat_request.session_id or f"session_{uuid4().hex}"
+    user_id = user["uid"] if user and not chat_request.is_temporary_chat else None
+    if user_id:
+        with _session_persistence("Chat storage temporarily unavailable") as chat_repo:
+            chat_repo.check_session_access(user_id, session_id)
+
     try:
         pii_vault = get_pii_vault()
-        llm_engine = get_llm_engine()
-        masked_message, pii_map = pii_vault.mask_text(chat_request.message)
+        llm_engine = None
+        context = pii_vault.context()
+        masked_message = context.mask(chat_request.message)
 
         document_pairs: list[tuple[str, str]] = []
         multi_contexts = [str(item or "").strip() for item in (chat_request.document_contexts or []) if str(item or "").strip()]
         multi_names = [str(item or "").strip() for item in (chat_request.document_names or [])]
         if multi_contexts:
-            for index, context in enumerate(multi_contexts, start=1):
+            for index, text in enumerate(multi_contexts, start=1):
                 name = multi_names[index - 1] if index - 1 < len(multi_names) and multi_names[index - 1] else f"Document {index}"
-                document_pairs.append((name, context))
+                document_pairs.append((name, text))
 
         single_context = (chat_request.document_context or "").strip()
         if not document_pairs and single_context:
             document_pairs.append((chat_request.document_name or "uploaded document", single_context))
 
-        document_context = ""
-        if document_pairs:
-            merged_blocks = [
-                f"[{name}]\n{context[:4000]}"
-                for name, context in document_pairs[:5]
-            ]
-            document_context = "\n\n---\n\n".join(merged_blocks)[:16000]
-
         masked_document_context = ""
-        doc_pii_map: dict[str, str] = {}
-        if document_context:
-            masked_document_context, doc_pii_map = pii_vault.mask_text(document_context)
-
-        document_label = ", ".join(name for name, _ in document_pairs[:5]) if document_pairs else None
-        session_id = chat_request.session_id or f"session_{uuid4().hex}"
+        if document_pairs:
+            _require_confidential_processing(temporary=chat_request.is_temporary_chat)
+            # Filenames can identify people. Each document is masked separately so that
+            # old placeholders from two documents are never treated as one person.
+            masked_document_context = "\n\n---\n\n".join(
+                f"[Document {index}]\n{context.mask(text[:4000])}"
+                for index, (_, text) in enumerate(document_pairs[:5], start=1)
+            )[:16000]
+        document_label = "uploaded documents" if document_pairs else None
         citations: list[Citation] = []
         overall_confidence: Optional[float] = None
-        skip_follow_ups = False
-
+        legal_status = None
         if is_legal_query(masked_message):
             try:
-                qdrant_manager = get_qdrant_manager()
-                if qdrant_manager is not None:
-                    act_filters = infer_act_filters(masked_message)
-                    raw_citations: list[dict[str, Any]] = []
-                    seen_citations: set[tuple[str, str]] = set()
+                candidates, candidate_score = _retrieve_legal_citations(masked_message, request, rerank=True)
+                if not candidates:
+                    legal_status = "insufficient_evidence"
+                    ai_response_masked = INSUFFICIENT_EVIDENCE
+                else:
+                    llm_engine = get_llm_engine()
+                    runner = _build_agentic_rag_runner(llm_engine, get_qdrant_manager())
+                    legal_query = masked_message
+                    if masked_document_context:
+                        legal_query += f"\n\nDocument context from uploaded file:\n{masked_document_context[:5000]}"
 
-                    for act_filter in act_filters:
-                        retrieval = qdrant_manager.retrieve_context_with_metadata(
-                            query_string=masked_message,
-                            filter_status="active",
-                            filter_act=act_filter,
-                        )
-                        for item in retrieval.get("citations", []):
-                            citation_doc_id = str(item.get("doc_id") or "")
-                            citation_snippet = str(item.get("snippet") or "")
-                            citation_key = (citation_doc_id, citation_snippet.strip().lower())
-                            if citation_key in seen_citations:
-                                continue
-                            seen_citations.add(citation_key)
-                            raw_citations.append(item)
-
-                    raw_citations = rerank_candidates(
-                        query=masked_message,
-                        candidates=raw_citations,
-                    )
-
-                    citations = [Citation(**item) for item in raw_citations]
-                    citations = [
-                        citation
-                        for citation in citations
-                        if _citation_matches_allowed_acts(citation, act_filters)
-                    ]
-                    citations.sort(key=lambda item: item.confidence, reverse=True)
-                    citations = _normalize_citation_links(citations[:8], request)
-
-                    use_agentic_qdrant = os.getenv("ENABLE_AGENTIC_RAG", "true").strip().lower() not in {"0", "false", "no"}
-                    if use_agentic_qdrant and citations:
-                        retrieved_context = [
-                            _format_citation_context(item)
-                            for item in citations
-                            if item.snippet
-                        ]
-                        legal_masked_query = masked_message
-                        if masked_document_context:
-                            legal_masked_query = (
-                                f"{masked_message}\n\n"
-                                "Document context from uploaded file:\n"
-                                f"{masked_document_context[:5000]}"
-                            )
-                        try:
-                            agentic_runner = _build_agentic_rag_runner(
-                                llm_engine=llm_engine,
-                                retrieval_manager=qdrant_manager,
-                            )
-                            agentic_result = agentic_runner.run(
-                                masked_query=legal_masked_query,
-                                masked_document_context=masked_document_context,
-                                request=request,
-                            )
-                            ai_response_masked = agentic_result.response
-                            citations = agentic_result.citations
-                            overall_confidence = agentic_result.overall_confidence
-                            skip_follow_ups = agentic_result.clarifying_question is not None
-                        except Exception as exc:
-                            logger.warning("Agentic RAG failed on Qdrant, falling back to direct LLM: %s", exc)
-                            ai_response_masked = llm_engine.generate_legal_response(
-                                masked_query=legal_masked_query,
-                                retrieved_context_list=retrieved_context,
-                            )
-                    elif citations:
-                        overall_confidence = round(
-                            sum(item.confidence for item in citations) / len(citations),
-                            2,
-                        )
-                        retrieved_context = [
-                            _format_citation_context(item)
-                            for item in citations
-                            if item.snippet
-                        ]
-                        legal_masked_query = masked_message
-                        if masked_document_context:
-                            legal_masked_query = (
-                                f"{masked_message}\n\n"
-                                "Document context from uploaded file:\n"
-                                f"{masked_document_context[:5000]}"
-                            )
-                        ai_response_masked = llm_engine.generate_legal_response(
-                            masked_query=legal_masked_query,
-                            retrieved_context_list=retrieved_context,
+                    use_agentic = os.getenv("ENABLE_AGENTIC_RAG", "true").strip().lower() not in {"0", "false", "no"}
+                    if use_agentic:
+                        result = runner.run(
+                            masked_query=legal_query,
+                            masked_document_context=masked_document_context,
+                            request=request,
                         )
                     else:
-                        citations = []
-                        overall_confidence = None
-                        if masked_document_context:
-                            ai_response_masked = _generate_document_grounded_response(
-                                llm_engine=llm_engine,
-                                masked_query=masked_message,
-                                masked_document_context=masked_document_context,
-                                document_name=document_label,
+                        requested_refs = _extract_requested_references(masked_message)
+                        if requested_refs:
+                            candidates = [
+                                item for item in candidates
+                                if _citation_matches_requested_references(item, requested_refs)
+                            ]
+                            candidate_score = (
+                                round(sum(item.confidence for item in candidates) / len(candidates), 2)
+                                if candidates else None
                             )
-                        else:
-                            ai_response_masked = llm_engine.generate_general_response(
-                                masked_query=masked_message,
-                            )
-                else:
-                    logger.error("Qdrant retrieval backend is unavailable; cannot provide citation-grounded legal answer.")
-                    ai_response_masked = (
-                        "I couldn't access the legal source index right now, so I can't provide a "
-                        "citation-grounded legal answer at the moment. Please try again shortly."
-                    )
-            except Exception as exc:
-                logger.exception("Legal retrieval failed: %s", exc)
-                ai_response_masked = (
-                    "I couldn't access the legal source index right now, so I can't provide a "
-                    "citation-grounded legal answer at the moment. Please try again shortly."
-                )
+                        result = runner.judge_evidence(
+                            masked_query=legal_query,
+                            requested_refs=requested_refs,
+                            context_blocks=[_format_citation_context(item) for item in candidates],
+                            citations=candidates,
+                            overall_confidence=candidate_score,
+                        )
+
+                    ai_response_masked = result.response
+                    citations = result.citations
+                    overall_confidence = result.overall_confidence
+                    legal_status = result.legal_status
+            except RetrievalUnavailable:
+                legal_status = "retrieval_unavailable"
+                ai_response_masked = RETRIEVAL_UNAVAILABLE
+            except Exception:
+                logger.warning("Legal answer verification failed")
+                legal_status = "verification_unavailable"
+                ai_response_masked = VERIFICATION_UNAVAILABLE
         else:
+            llm_engine = get_llm_engine()
             if masked_document_context:
                 ai_response_masked = _generate_document_grounded_response(
                     llm_engine=llm_engine,
@@ -1758,105 +1669,109 @@ async def process_chat(chat_request: ChatRequest, request: Request, user: dict =
                     document_name=document_label,
                 )
             else:
-                ai_response_masked = llm_engine.generate_general_response(
-                    masked_query=masked_message,
-                )
-        
-        merged_pii_map = {**doc_pii_map, **pii_map}
-        final_readable_response = pii_vault.unmask_text(ai_response_masked, merged_pii_map)
+                ai_response_masked = llm_engine.generate_general_response(masked_query=masked_message)
 
-        should_try_indian_kanoon = _should_fetch_indian_kanoon_links(chat_request.message)
-        if should_try_indian_kanoon:
+        can_enrich_answer = legal_status in {None, "grounded"}
+
+        final_readable_response = context.restore(ai_response_masked)
+
+        search_query = None
+        if (
+            can_enrich_answer
+            and not document_pairs
+            and is_allowed(Destination.SEARCH, DataClass.MASKED_CHAT, temporary=chat_request.is_temporary_chat)
+            and is_legal_query(masked_message)
+            and _should_fetch_indian_kanoon_links(masked_message)
+        ):
+            search_query = public_search_query(masked_message)
+        if search_query:
             try:
-                include_related_links = os.environ.get("ENABLE_INDIAN_KANOON_LINKS", "true").strip().lower() not in {"0", "false", "no"}
-                if include_related_links:
-                    max_links = int(os.environ.get("INDIAN_KANOON_MAX_LINKS", "3") or "3")
-                    case_links = fetch_indian_kanoon_case_links(
-                        query=chat_request.message,
-                        max_links=max_links,
-                    )
-                    links_section = _build_related_case_links_markdown(case_links)
-                    if links_section:
-                        final_readable_response = f"{final_readable_response}\n\n{links_section}"
+                max_links = int(os.environ.get("INDIAN_KANOON_MAX_LINKS", "3") or "3")
+                case_links = fetch_indian_kanoon_case_links(query=search_query, max_links=max_links)
+                links_section = _build_related_case_links_markdown(case_links)
+                if links_section:
+                    final_readable_response = f"{final_readable_response}\n\n{links_section}"
             except Exception as exc:
-                logger.warning("Failed to fetch Indian Kanoon related links: %s", exc)
+                logger.warning("Could not fetch related case links (%s)", type(exc).__name__)
 
         follow_ups: list[str] = []
-        if not skip_follow_ups:
+        if can_enrich_answer:
             try:
                 follow_ups = llm_engine.generate_follow_up_questions(
-                    user_query=chat_request.message,
-                    assistant_answer=final_readable_response,
+                    user_query=masked_message,
+                    assistant_answer=ai_response_masked,
                     max_count=5,
                 )
+                follow_ups = [context.restore(item) for item in follow_ups]
             except Exception as exc:
-                logger.warning("Failed to generate follow-up suggestions: %s", exc)
+                follow_ups = []
+                logger.warning("Failed to generate follow-up suggestions (%s)", type(exc).__name__)
 
             if not follow_ups:
                 follow_ups = _fallback_follow_ups(chat_request.message, citations)
         
-        # Step 5: Save to Oracle DB (if NOT temporary and authenticated)
-        if not chat_request.is_temporary_chat and user and user.get("uid"):
-            try:
-                chat_repo = get_chat_repo()
-                user_id = str(user["uid"])
-                existing_messages = chat_repo.get_session_messages(
-                    user_id=user_id,
-                    session_id=session_id,
-                )
-                is_first_turn = len(existing_messages) == 0
-                session_title: str | None = None
-                if is_first_turn:
-                    session_title = llm_engine.generate_session_title(
-                        user_message=chat_request.message,
-                        assistant_message=final_readable_response,
-                    )
-
+        if user_id:
+            with _session_persistence("Chat turn could not be saved") as chat_repo:
+                existing_messages = chat_repo.get_session_messages(user_id=user_id, session_id=session_id)
+                session_title = None
+                if not existing_messages and llm_engine is not None and can_enrich_answer:
+                    session_title = _restore_title(context, llm_engine.generate_session_title(
+                        user_message=masked_message,
+                        assistant_message=ai_response_masked,
+                    ))
                 chat_repo.save_chat_turn(
                     user_id=user_id,
                     session_id=session_id,
                     user_message=chat_request.message,
                     assistant_message=final_readable_response,
-                    masked_entities=pii_map,
+                    masked_entities={},
                     assistant_citations=[item.model_dump() for item in citations],
                     assistant_follow_ups=follow_ups,
                     assistant_overall_confidence=overall_confidence,
                     session_title=session_title,
                 )
-            except Exception as exc:
-                logger.exception("Failed to save chat history to Oracle: %s", exc)
-            
+
         return ChatResponse(
             response=final_readable_response,
+            legal_status=legal_status,
             session_id=session_id,
-            masked_entities=pii_map,
+            masked_entities=context.mapping,
             citations=citations,
             overall_confidence=overall_confidence,
             follow_ups=follow_ups,
         )
         
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except (HTTPException, EgressDenied, UnresolvedPlaceholderError):
+        raise
+    except Exception:
+        logger.error("Chat processing failed")
+        raise HTTPException(status_code=500, detail="Chat processing failed") from None
 
 
 @app.post("/api/drafts/generate", response_model=DraftGenerateResponse)
 async def generate_legal_draft(
     request: DraftGenerateRequest,
-    user: dict = Depends(verify_token),
+    user: dict = Depends(require_user),
 ):
-    """Generate and persist legal draft, then optionally email it to the authenticated user."""
+    """Generate and save a legal draft for its owner to review."""
     user_id = get_required_user_id(user)
     case_facts = (request.case_facts or "").strip()
     if not case_facts:
         raise HTTPException(status_code=400, detail="case_facts is required")
+    if request.is_temporary_chat:
+        raise HTTPException(status_code=409, detail="Drafts are saved to your account, so temporary chat cannot create them")
 
+    if request.session_id:
+        with _session_persistence("Draft storage temporarily unavailable") as chat_repo:
+            chat_repo.check_session_access(user_id, request.session_id)
+
+    _require_confidential_processing()
     application_type = _normalize_application_type(request.application_type)
-    pii_vault = get_pii_vault()
     llm_engine = get_llm_engine()
 
-    masked_case_facts, pii_map = pii_vault.mask_text(case_facts)
-    recent_context = _extract_recent_session_context(user_id=user_id, session_id=request.session_id)
-    masked_context, _ = pii_vault.mask_text(recent_context) if recent_context else ("", {})
+    context = get_pii_vault().context()
+    masked_case_facts = context.mask(case_facts)
+    masked_context = context.mask(_extract_recent_session_context(user_id=user_id, session_id=request.session_id))
 
     draft_prompt = _build_legal_draft_prompt(
         application_type=application_type,
@@ -1865,87 +1780,44 @@ async def generate_legal_draft(
     )
 
     try:
-        generated_masked = llm_engine.generate_general_response(draft_prompt)
-    except Exception as exc:
-        logger.exception("Draft generation failed: %s", exc)
-        raise HTTPException(status_code=500, detail="Draft generation failed")
+        generated_masked = llm_engine.generate_general_response(draft_prompt, critical=True)
+    except Exception:
+        logger.warning("Critical draft generation failed")
+        raise HTTPException(status_code=503, detail="Draft generation temporarily unavailable") from None
 
-    draft_content = pii_vault.unmask_text(generated_masked, pii_map)
+    draft_content = context.restore(generated_masked)
     title = f"{APPLICATION_TYPE_LABELS.get(application_type, 'Legal Draft')} - {datetime.utcnow().date().isoformat()}"
     draft_id = f"draft_{uuid4().hex}"
     email_id = str(user.get("email") or "").strip() or None
 
-    chat_repo = get_chat_repo()
-    chat_repo.save_user_draft(
-        user_id=user_id,
-        draft_id=draft_id,
-        email_id=email_id,
-        application_type=application_type,
-        title=title,
-        draft_content=draft_content,
-        session_id=request.session_id,
-        draft_meta={
-            "source": "agentic_drafting",
-            "auto_email_requested": bool(request.auto_email_to_user),
-        },
-    )
-
+    chat_turn = None
     if request.session_id:
-        session_title = None
-        try:
-            existing = chat_repo.get_session_messages(
-                user_id=user_id,
-                session_id=request.session_id,
-            )
-            if not existing:
-                session_title = llm_engine.generate_session_title(
-                    user_message=f"Generate legal draft: {APPLICATION_TYPE_LABELS.get(application_type, 'Legal Draft')}",
-                    assistant_message=f"### {title}\n\n{draft_content}",
-                )
-        except Exception:
-            session_title = None
+        chat_turn = {
+            "user_message": f"Generate legal draft: {APPLICATION_TYPE_LABELS.get(application_type, 'Legal Draft')}",
+            "assistant_message": f"### {title}\n\n{draft_content}\n\n> {DRAFT_DISCLAIMER}",
+            "masked_entities": {},
+            "session_title": title,
+        }
 
-        try:
-            chat_repo.save_chat_turn(
-                user_id=user_id,
-                session_id=request.session_id,
-                user_message=f"Generate legal draft: {APPLICATION_TYPE_LABELS.get(application_type, 'Legal Draft')}",
-                assistant_message=f"### {title}\n\n{draft_content}\n\n> {DRAFT_DISCLAIMER}",
-                masked_entities={},
-                session_title=session_title,
-            )
-        except Exception as exc:
-            logger.exception("Failed to append generated draft into chat history: %s", exc)
-
-    email_target = email_id
-    email_sent = False
-    email_message = "Draft generated successfully."
-    if request.auto_email_to_user and email_target:
-        sent, delivery_message = send_legal_draft_email(
-            recipient_email=email_target,
-            subject=_build_draft_email_subject(application_type, title),
-            draft_title=title,
+    with _session_persistence("Draft could not be saved") as chat_repo:
+        chat_repo.save_user_draft(
+            user_id=user_id,
+            draft_id=draft_id,
+            email_id=email_id,
+            application_type=application_type,
+            title=title,
             draft_content=draft_content,
-            disclaimer=DRAFT_DISCLAIMER,
+            session_id=request.session_id or None,
+            draft_meta={
+                "source": "agentic_drafting",
+                "auto_email_requested": bool(request.auto_email_to_user),
+            },
+            chat_turn=chat_turn,
         )
-        email_sent = sent
-        email_message = delivery_message
-        chat_repo.mark_draft_delivery(
-            user_id=user_id,
-            draft_id=draft_id,
-            delivery_status="sent" if sent else "email_failed",
-            last_delivery_error="" if sent else delivery_message,
-            emailed_at=sent,
-        )
-    elif request.auto_email_to_user and not email_target:
-        email_message = "Draft generated, but user email is unavailable."
-        chat_repo.mark_draft_delivery(
-            user_id=user_id,
-            draft_id=draft_id,
-            delivery_status="email_skipped",
-            last_delivery_error="User email unavailable from auth context",
-            emailed_at=False,
-        )
+
+    email_message = "Draft generated successfully."
+    if request.auto_email_to_user:
+        email_message = "Draft generated. Review it, then choose to email it."
 
     return DraftGenerateResponse(
         draft_id=draft_id,
@@ -1953,57 +1825,81 @@ async def generate_legal_draft(
         application_type=application_type,
         draft_content=draft_content,
         disclaimer=DRAFT_DISCLAIMER,
-        email_target=email_target,
-        email_sent=email_sent,
+        email_target=email_id,
+        email_sent=False,
         email_message=email_message,
     )
 
 
-@app.post("/api/drafts/{draft_id}/email", response_model=DraftEmailResponse)
-async def email_saved_draft(
-    draft_id: str,
-    request: DraftEmailRequest,
-    user: dict = Depends(verify_token),
-):
-    """Email an already-generated draft to user-selected or authenticated email."""
-    user_id = get_required_user_id(user)
-    chat_repo = get_chat_repo()
-    draft = chat_repo.get_user_draft(user_id=user_id, draft_id=draft_id)
+def _draft_delivery_preview(draft_id: str, user: dict[str, str]) -> tuple[Any, DraftDeliveryPreview]:
+    with _session_persistence("Draft storage temporarily unavailable") as chat_repo:
+        draft = chat_repo.get_user_draft(user_id=user["uid"], draft_id=draft_id)
     if not draft:
-        raise HTTPException(status_code=404, detail="Draft not found")
-
-    recipient_email = (request.recipient_email or "").strip() or str(draft.get("email_id") or "").strip() or str(user.get("email") or "").strip()
-    if not recipient_email:
-        raise HTTPException(status_code=400, detail="Recipient email is required")
-
-    sent, message = send_legal_draft_email(
-        recipient_email=recipient_email,
+        raise HTTPException(404, "Draft not found")
+    if not user["email"]:
+        raise HTTPException(403, "A verified email is required for delivery")
+    if not is_allowed(Destination.EMAIL, DataClass.CONFIDENTIAL):
+        raise HTTPException(403, "Draft delivery is disabled on this server")
+    return chat_repo, DraftDeliveryPreview(
+        approval_id="",
+        recipient_email=user["email"],
         subject=_build_draft_email_subject(str(draft.get("application_type") or "custom"), str(draft.get("title") or "")),
         draft_title=str(draft.get("title") or "Legal Draft"),
         draft_content=str(draft.get("draft_content") or ""),
         disclaimer=DRAFT_DISCLAIMER,
     )
 
-    chat_repo.mark_draft_delivery(
-        user_id=user_id,
-        draft_id=draft_id,
-        delivery_status="sent" if sent else "email_failed",
-        last_delivery_error="" if sent else message,
-        emailed_at=sent,
-    )
 
-    return DraftEmailResponse(
-        draft_id=draft_id,
-        sent=sent,
-        recipient_email=recipient_email,
-        message=message,
+def _approval_fields(user_id: str, action: str, resource_id: str, content: Any, recipient: str = "") -> dict[str, str]:
+    return {
+        "subject": user_id, "action": action, "resource_id": resource_id,
+        "recipient": recipient, "content": json.dumps(content, ensure_ascii=False, sort_keys=True),
+    }
+
+
+def _consume_approval(approval_id: str, fields: dict[str, str]) -> None:
+    try:
+        _approvals.consume(approval_id, **fields)
+    except ApprovalError:
+        raise HTTPException(409, "Obtain a fresh preview and confirm this action") from None
+
+
+@app.post("/api/drafts/{draft_id}/email/preview", response_model=DraftDeliveryPreview)
+async def preview_draft_delivery(draft_id: str, response: Response, user: dict = Depends(require_user)):
+    _, preview = _draft_delivery_preview(draft_id, user)
+    fields = _approval_fields(
+        user["uid"], "draft-email", draft_id, preview.model_dump(exclude={"approval_id"}), user["email"],
     )
+    preview.approval_id = _approvals.issue(**fields).approval_id
+    response.headers["Cache-Control"] = "no-store"
+    return preview
+
+
+@app.post("/api/drafts/{draft_id}/email", response_model=DraftEmailResponse)
+async def email_saved_draft(draft_id: str, request: DraftEmailRequest, user: dict = Depends(require_user)):
+    chat_repo, preview = _draft_delivery_preview(draft_id, user)
+    requested_email = (request.recipient_email or "").strip()
+    if requested_email and requested_email.casefold() != preview.recipient_email.casefold():
+        raise HTTPException(403, "Delivery requires the verified email address")
+    _consume_approval(request.approval_id, _approval_fields(
+        user["uid"], "draft-email", draft_id, preview.model_dump(exclude={"approval_id"}), user["email"],
+    ))
+
+    sent, message = send_legal_draft_email(
+        recipient_email=preview.recipient_email,
+        subject=preview.subject,
+        draft_title=preview.draft_title,
+        draft_content=preview.draft_content,
+        disclaimer=preview.disclaimer,
+    )
+    message = _record_delivery(chat_repo, user["uid"], draft_id, sent, message)
+    return DraftEmailResponse(draft_id=draft_id, sent=sent, recipient_email=preview.recipient_email, message=message)
 
 
 @app.get("/api/drafts", response_model=list[DraftRecord])
 async def list_saved_drafts(
     session_id: str | None = Query(default=None),
-    user: dict = Depends(verify_token),
+    user: dict = Depends(require_user),
 ):
     """List generated drafts for authenticated user, optionally by chat session."""
     user_id = get_required_user_id(user)
@@ -2012,17 +1908,17 @@ async def list_saved_drafts(
         rows = get_chat_repo().list_user_drafts(user_id=user_id, session_id=session_id)
         return [DraftRecord(**item) for item in rows]
     except EnvironmentError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable")
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch draft history: {exc}")
+        raise HTTPException(status_code=500, detail="Failed to fetch draft history")
 
 
 @app.get("/api/drafts/{draft_id}", response_model=DraftRecord)
 async def get_saved_draft(
     draft_id: str,
-    user: dict = Depends(verify_token),
+    user: dict = Depends(require_user),
 ):
     """Get one generated draft owned by authenticated user."""
     user_id = get_required_user_id(user)
@@ -2033,18 +1929,18 @@ async def get_saved_draft(
             raise HTTPException(status_code=404, detail="Draft not found")
         return DraftRecord(**draft)
     except EnvironmentError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable")
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch draft: {exc}")
+        raise HTTPException(status_code=500, detail="Failed to fetch draft")
 
 
 @app.patch("/api/drafts/{draft_id}", response_model=DraftRecord)
 async def update_saved_draft(
     draft_id: str,
     request: DraftUpdateRequest,
-    user: dict = Depends(verify_token),
+    user: dict = Depends(require_user),
 ):
     """Update saved draft title/content for authenticated user."""
     user_id = get_required_user_id(user)
@@ -2073,18 +1969,18 @@ async def update_saved_draft(
             raise HTTPException(status_code=404, detail="Draft not found")
         return DraftRecord(**latest)
     except EnvironmentError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable")
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to update draft: {exc}")
+        raise HTTPException(status_code=500, detail="Failed to update draft")
 
 
 @app.get("/api/drafts/{draft_id}/export")
 async def export_saved_draft(
     draft_id: str,
     format: str = Query(default="pdf"),
-    user: dict = Depends(verify_token),
+    user: dict = Depends(require_user),
 ):
     """Export saved draft as PDF or DOCX for download."""
     user_id = get_required_user_id(user)
@@ -2108,17 +2004,17 @@ async def export_saved_draft(
             payload = render_draft_docx_bytes(title=title, draft_content=content, disclaimer=DRAFT_DISCLAIMER)
             media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             extension = "docx"
-    except RuntimeError as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+    except UnsupportedDraftPdfText as exc:
+        raise HTTPException(422, str(exc)) from None
     except Exception as exc:
-        logger.exception("Draft export failed: %s", exc)
-        raise HTTPException(status_code=500, detail="Draft export failed")
+        logger.warning("Draft export failed (%s)", type(exc).__name__)
+        raise HTTPException(500, "Draft export failed") from None
 
     filename = f"{_slugify_filename(title)}.{extension}"
     return Response(
         content=payload,
         media_type=media_type,
-        headers={"Content-Disposition": f"attachment; filename={filename}"},
+        headers={"Content-Disposition": f"attachment; filename={filename}", "Cache-Control": "no-store"},
     )
 
 
@@ -2126,14 +2022,14 @@ async def export_saved_draft(
 async def analyze_fir_document(
     request: Request,
     file: UploadFile = File(...),
-    query: str | None = Form(default=None),
+    query: str | None = Form(default=None, max_length=1500),
     encrypted_payload_b64: str | None = Form(default=None),
     iv_b64: str | None = Form(default=None),
     encryption_alg: str | None = Form(default=None),
     key_id: str | None = Form(default=None),
     session_id: str | None = Form(default=None),
     is_temporary_chat: bool = Form(default=False),
-    user: dict = Depends(verify_token),
+    user: dict = Depends(require_user),
 ):
     """Analyze uploaded FIR/scanned document with OCR, translation, PII masking, and legal grounding."""
 
@@ -2147,16 +2043,27 @@ async def analyze_fir_document(
             detail="Unsupported file type. Upload PDF, PNG, JPG, JPEG, WEBP, TIFF, or BMP.",
         )
 
+    user_id = user["uid"]
+    if session_id and not is_temporary_chat:
+        with _session_persistence("FIR storage temporarily unavailable") as chat_repo:
+            chat_repo.check_session_access(user_id, session_id)
+
+    _require_confidential_processing(temporary=is_temporary_chat)
     evidence_id: str | None = None
     encrypted_stored = False
 
     try:
-        file_bytes = await file.read()
+        file_bytes = await file.read(_MAX_UPLOAD_BYTES + 1)
+        await file.close()
         if not file_bytes:
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        if len(file_bytes) > _MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="The file is larger than the 10 MB limit.")
 
         ocr_service = get_ocr_service()
-        pages = ocr_service.extract_pages_from_bytes(filename=filename, file_bytes=file_bytes)
+        pages = ocr_service.extract_pages_from_bytes(
+            filename=filename, file_bytes=file_bytes, temporary=is_temporary_chat
+        )
         del file_bytes
         if not pages:
             raise HTTPException(status_code=422, detail="No readable text found in uploaded document.")
@@ -2172,18 +2079,33 @@ async def analyze_fir_document(
             )
 
         llm_engine = get_llm_engine()
-        translated_pages = translate_pages_to_english(pages, llm_engine=llm_engine)
-        compiled_text = "\n\n".join(
-            f"[Page {item['page']}]\n{item['text_en']}"
-            for item in translated_pages
-            if str(item.get("text_en") or "").strip()
-        )
-        if not compiled_text.strip():
-            raise HTTPException(status_code=422, detail="Unable to translate OCR text to usable content.")
+        context = get_pii_vault().context()
+        masked_pages = [{**item, "text": context.mask(str(item.get("text") or ""))} for item in pages]
+        translated_pages = translate_pages_to_english(masked_pages, llm_engine=llm_engine)
+        if [row.get("page") for row in masked_pages] != [row.get("page") for row in translated_pages]:
+            raise DocumentUnreadable("Translation did not cover every page. Retry with a readable text-based PDF.")
+        for source, translated in zip(masked_pages, translated_pages):
+            original = source["text"]
+            candidate = str(translated.get("text_en") or "")
+            language = translated.get("detected_language")
+            try:
+                # Translation can expose names the original script hid from detection.
+                candidate = context.mask_generated(candidate)
+            except UnresolvedPlaceholderError:
+                candidate = original
+            if not candidate.strip() or Counter(re.findall(r"\d+", candidate)) != Counter(re.findall(r"\d+", original)):
+                candidate = original
+            if candidate == original:
+                translated["translation_status"] = "english_source" if language == "en" else "original_retained"
+            else:
+                translated["translation_status"] = "translated"
+            translated["text_en"] = candidate
 
-        pii_vault = get_pii_vault()
-        masked_text, pii_map = pii_vault.mask_text(compiled_text)
+        compiled_text = "\n\n".join(f"[Page {row['page']}]\n{row['text_en']}" for row in translated_pages)
+        if len(compiled_text) > _FIR_ANALYSIS_CHAR_LIMIT:
+            raise DocumentUnreadable("The document exceeds the complete-analysis limit. Upload fewer pages.")
 
+        masked_text = compiled_text
         summary_prompt = (
             "Summarize this FIR/scanned legal document in English with clear bullet points. "
             "Use ONLY facts explicitly visible in OCR text. If any field is unclear/noisy, say 'Not clearly visible in OCR'. "
@@ -2192,12 +2114,15 @@ async def analyze_fir_document(
             "These are intentional and stand for the real values. Always copy any such placeholder token EXACTLY as written into your answer; "
             "never replace it with 'redacted', 'not visible', 'unavailable', or any descriptive phrase. "
             "Only state a field is missing if its placeholder is entirely absent from the source.\n\n"
-            f"Document text:\n{masked_text[:20000]}"
+            f"Document text:\n{masked_text}"
         )
-        summary_masked = llm_engine.generate_general_response(summary_prompt)
+        try:
+            summary_masked = llm_engine.generate_general_response(summary_prompt, critical=True)
+        except Exception:
+            raise HTTPException(503, "Document summary temporarily unavailable") from None
 
-        effective_query = (query or "").strip() or summary_masked
-        requested_references = _extract_requested_references(f"{masked_text[:6000]}\n{effective_query[:1500]}")
+        effective_query = context.mask((query or "").strip()) or summary_masked
+        requested_references = _extract_requested_references(f"{masked_text}\n{effective_query}")
         reference_hint = ", ".join(requested_references[:10]) if requested_references else "Not clearly visible in OCR"
         offence_guidance_markdown = _build_offence_guidance_markdown(compiled_text, requested_references)
         legal_query = (
@@ -2205,12 +2130,18 @@ async def analyze_fir_document(
             "for this FIR/scanned document. Use OCR text as primary evidence and do not invent missing facts. "
             "If OCR text is unclear, explicitly mention uncertainty."
             f"\n\nObserved references in OCR text: {reference_hint}"
-            f"\n\nOCR Extracted Text:\n{masked_text[:12000]}"
-            f"\n\nSummary Draft:\n{summary_masked[:3000]}"
-            f"\n\nUser focus:\n{effective_query[:1500]}"
+            f"\n\nOCR Extracted Text:\n{masked_text}"
+            f"\n\nSummary Draft:\n{summary_masked}"
+            f"\n\nUser focus:\n{effective_query}"
         )
 
-        citations, overall_confidence = _retrieve_legal_citations(legal_query, request)
+        try:
+            retrieval_query = f"{effective_query}\nObserved references: {reference_hint}\n{summary_masked}"
+            citations, overall_confidence = _retrieve_legal_citations(retrieval_query, request)
+            legal_status = "insufficient_evidence"
+        except RetrievalUnavailable:
+            citations, overall_confidence = [], None
+            legal_status = "retrieval_unavailable"
 
         if citations and requested_references:
             matched_citations = [
@@ -2234,30 +2165,32 @@ async def analyze_fir_document(
             if item.snippet
         ]
 
-        if not retrieved_context:
+        if legal_status == "retrieval_unavailable":
+            final_response_masked = RETRIEVAL_UNAVAILABLE
+        elif not retrieved_context:
             ocr_reference_hint = ", ".join(requested_references[:8]) if requested_references else "none clearly detected"
-            final_response_masked = (
-                "I extracted and summarized the uploaded document, but I could not find sufficiently "
-                "reliable legal-source matches yet. "
-                f"OCR-detected legal references: {ocr_reference_hint}. "
-                "Please refine the query with known Act/Section references or verify the exact section text."
-            )
-            if offence_guidance_markdown:
-                final_response_masked = f"{final_response_masked}\n\n{offence_guidance_markdown}"
+            final_response_masked = f"{INSUFFICIENT_EVIDENCE} OCR-detected references: {ocr_reference_hint}."
         else:
-            final_response_masked = llm_engine.generate_legal_response(
-                masked_query=legal_query,
-                retrieved_context_list=retrieved_context,
-            )
-            if offence_guidance_markdown:
+            try:
+                final_response_masked = llm_engine.generate_legal_response(
+                    masked_query=legal_query,
+                    retrieved_context_list=retrieved_context,
+                )
+                legal_status = "grounded"
+            except Exception:
+                legal_status = "verification_unavailable"
+                final_response_masked = VERIFICATION_UNAVAILABLE
+                citations, overall_confidence = [], None
+
+            if legal_status == "grounded" and offence_guidance_markdown:
                 final_response_masked = (
                     f"{final_response_masked}\n\n"
                     "### Practical Next Steps\n"
                     f"{offence_guidance_markdown}"
                 )
 
-        summary = pii_vault.unmask_text(summary_masked, pii_map)
-        final_response = pii_vault.unmask_text(final_response_masked, pii_map)
+        summary = context.restore(summary_masked)
+        final_response = context.restore(final_response_masked)
 
         assistant_content = [
             "### OCR Summary",
@@ -2267,93 +2200,75 @@ async def analyze_fir_document(
             final_response,
         ]
 
-        if not is_temporary_chat and user and user.get("uid") and session_id:
-            session_title = None
-            try:
-                existing = get_chat_repo().get_session_messages(
-                    user_id=str(user["uid"]),
-                    session_id=session_id,
-                )
-                if not existing:
-                    session_title = llm_engine.generate_session_title(
-                        user_message=f"Uploaded document: {filename}",
-                        assistant_message=summary,
-                    )
-            except Exception:
-                session_title = None
+        if not is_temporary_chat:
+            chat_turn = None
+            if session_id:
+                chat_turn = {
+                    "user_message": f"Uploaded document: {filename}",
+                    "assistant_message": "\n".join(assistant_content),
+                    "masked_entities": {},
+                    "assistant_citations": [item.model_dump() for item in citations],
+                    "assistant_overall_confidence": overall_confidence,
+                    "session_title": "Uploaded document",
+                }
 
-            try:
-                chat_repo = get_chat_repo()
-                chat_repo.save_chat_turn(
-                    user_id=str(user["uid"]),
-                    session_id=session_id,
-                    user_message=f"Uploaded document: {filename}",
-                    assistant_message="\n".join(assistant_content),
-                    masked_entities=pii_map,
-                    assistant_citations=[item.model_dump() for item in citations],
-                    assistant_overall_confidence=overall_confidence,
-                    session_title=session_title,
-                )
-            except Exception as exc:
-                logger.exception("Failed to persist upload chat history: %s", exc)
-
-        if (
-            user
-            and user.get("uid")
-            and encrypted_payload_b64
-            and iv_b64
-            and encryption_alg
-        ):
-            try:
+            if encrypted_payload_b64 and iv_b64 and encryption_alg:
                 evidence_id = f"evi_{uuid4().hex}"
-                chat_repo = get_chat_repo()
-                chat_repo.save_encrypted_evidence(
-                    user_id=str(user["uid"]),
-                    evidence_id=evidence_id,
-                    file_name=filename,
-                    file_extension=extension,
-                    encrypted_payload_b64=encrypted_payload_b64,
-                    iv_b64=iv_b64,
-                    encryption_alg=encryption_alg,
-                    key_id=key_id,
-                    masked_summary=summary_masked,
-                    masked_analysis=final_response_masked,
-                    session_id=session_id,
-                )
+                with _session_persistence("FIR evidence and history could not be saved") as chat_repo:
+                    chat_repo.save_encrypted_evidence(
+                        user_id=user_id,
+                        evidence_id=evidence_id,
+                        file_name=filename,
+                        file_extension=extension,
+                        encrypted_payload_b64=encrypted_payload_b64,
+                        iv_b64=iv_b64,
+                        encryption_alg=encryption_alg,
+                        key_id=key_id,
+                        masked_summary=summary_masked,
+                        masked_analysis=final_response_masked,
+                        session_id=session_id or None,
+                        chat_turn=chat_turn,
+                    )
                 encrypted_stored = True
-            except Exception as exc:
-                logger.exception("Failed to persist encrypted evidence: %s", exc)
+            elif chat_turn:
+                with _session_persistence("FIR history could not be saved") as chat_repo:
+                    chat_repo.save_chat_turn(user_id=user_id, session_id=session_id, **chat_turn)
 
         extracted_pages = [
             OCRPageResult(
                 page=int(item.get("page") or 1),
                 detected_language=str(item.get("detected_language") or "unknown"),
-                text_en=str(item.get("text_en") or ""),
+                text_en=context.restore(str(item.get("text_en") or "")),
+                translation_status=item["translation_status"],
             )
             for item in translated_pages
         ]
 
         return OCRAnalyzeResponse(
             response=final_response,
+            legal_status=legal_status,
             summary=summary,
             extracted_pages=extracted_pages,
             citations=citations,
             overall_confidence=overall_confidence,
-            masked_entities=pii_map,
+            masked_entities=context.mapping,
             evidence_id=evidence_id,
             encrypted_stored=encrypted_stored,
         )
-    except HTTPException:
+    except (HTTPException, EgressDenied, UnresolvedPlaceholderError):
         raise
+    except DocumentUnreadable as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
     except Exception as exc:
-        logger.exception("FIR OCR analysis failed: %s", exc)
+        # Exception text can quote the document.
+        logger.error("FIR OCR analysis failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=500, detail="FIR OCR analysis failed. Please try again.")
 
 
 @app.get("/api/evidence", response_model=list[EvidenceSummary])
 async def list_user_evidence(
     session_id: str | None = None,
-    user: dict = Depends(verify_token),
+    user: dict = Depends(require_user),
 ):
     """List encrypted uploaded resources for authenticated user."""
     user_id = get_required_user_id(user)
@@ -2363,15 +2278,15 @@ async def list_user_evidence(
         rows = chat_repo.list_user_evidence(user_id=user_id, session_id=session_id)
         return [EvidenceSummary(**item) for item in rows]
     except EnvironmentError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable")
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch evidence list: {exc}")
+        raise HTTPException(status_code=500, detail="Failed to fetch evidence list")
 
 
 @app.get("/api/evidence/{evidence_id}", response_model=EvidencePayloadResponse)
-async def get_user_evidence(evidence_id: str, user: dict = Depends(verify_token)):
+async def get_user_evidence(evidence_id: str, user: dict = Depends(require_user)):
     """Get one encrypted uploaded resource payload for authenticated user."""
     user_id = get_required_user_id(user)
 
@@ -2384,45 +2299,27 @@ async def get_user_evidence(evidence_id: str, user: dict = Depends(verify_token)
     except HTTPException:
         raise
     except EnvironmentError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable")
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch evidence payload: {exc}")
+        raise HTTPException(status_code=500, detail="Failed to fetch evidence payload")
 
 
 @app.get("/api/connected-documents", response_model=list[ConnectedDocument])
 async def list_connected_documents():
-    """List legal source documents under backend/data, excluding the Case subtree."""
-    try:
-        if not _LEGAL_DOCS_DIR.exists() or not _LEGAL_DOCS_DIR.is_dir():
-            return []
-
-        documents: list[ConnectedDocument] = []
-        for path in _LEGAL_DOCS_DIR.rglob("*"):
-            if not path.is_file():
-                continue
-
-            relative = path.relative_to(_LEGAL_DOCS_DIR)
-            if relative.parts and relative.parts[0].lower() == "case":
-                continue
-
-            stat = path.stat()
-            documents.append(
-                ConnectedDocument(
-                    file_name=path.name,
-                    relative_path=relative.as_posix(),
-                    size_bytes=int(stat.st_size),
-                    updated_at=datetime.fromtimestamp(stat.st_mtime).isoformat(),
-                )
-            )
-
-        documents.sort(key=lambda item: item.relative_path.lower())
-        return documents
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to list connected documents: {exc}")
+    """List the reviewed public files that /legal can serve."""
+    return [
+        ConnectedDocument(
+            file_name=path.name,
+            relative_path=name,
+            size_bytes=path.stat().st_size,
+            updated_at=datetime.fromtimestamp(path.stat().st_mtime).isoformat(),
+        )
+        for name, path in list_public_files(_LEGAL_DOCS_DIR)
+    ]
 
 
 @app.get("/api/history/sessions", response_model=list[SessionSummary])
-async def get_history_sessions(user: dict = Depends(verify_token)):
+async def get_history_sessions(user: dict = Depends(require_user)):
     """List chat sessions for authenticated user."""
     user_id = get_required_user_id(user)
 
@@ -2431,15 +2328,15 @@ async def get_history_sessions(user: dict = Depends(verify_token)):
         rows = chat_repo.list_sessions(user_id=user_id)
         return [SessionSummary(**item) for item in rows]
     except EnvironmentError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable")
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch sessions: {exc}")
+        raise HTTPException(status_code=500, detail="Failed to fetch sessions")
 
 
 @app.get("/api/history/sessions/{session_id}", response_model=list[SessionMessage])
-async def get_history_messages(session_id: str, user: dict = Depends(verify_token)):
+async def get_history_messages(session_id: str, user: dict = Depends(require_user)):
     """Get messages for one chat session for authenticated user."""
     user_id = get_required_user_id(user)
 
@@ -2450,18 +2347,18 @@ async def get_history_messages(session_id: str, user: dict = Depends(verify_toke
             raise HTTPException(status_code=404, detail="Session not found")
         return [SessionMessage(**item) for item in rows]
     except EnvironmentError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable")
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch session messages: {exc}")
+        raise HTTPException(status_code=500, detail="Failed to fetch session messages")
 
 
 @app.patch("/api/history/sessions/{session_id}")
 async def update_history_session(
     session_id: str,
     request: UpdateSessionRequest,
-    user: dict = Depends(verify_token),
+    user: dict = Depends(require_user),
 ):
     """Update user-owned session metadata like title/pinned."""
     user_id = get_required_user_id(user)
@@ -2478,15 +2375,15 @@ async def update_history_session(
             raise HTTPException(status_code=404, detail="Session not found")
         return {"status": "ok"}
     except EnvironmentError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable")
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to update session: {exc}")
+        raise HTTPException(status_code=500, detail="Failed to update session")
 
 
 @app.delete("/api/history/sessions/{session_id}")
-async def delete_history_session(session_id: str, user: dict = Depends(verify_token)):
+async def delete_history_session(session_id: str, user: dict = Depends(require_user)):
     """Delete one user-owned chat session and all related messages."""
     user_id = get_required_user_id(user)
 
@@ -2497,82 +2394,76 @@ async def delete_history_session(session_id: str, user: dict = Depends(verify_to
             raise HTTPException(status_code=404, detail="Session not found")
         return {"status": "ok"}
     except EnvironmentError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable")
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to delete session: {exc}")
+        raise HTTPException(status_code=500, detail="Failed to delete session")
+
+
+def _share_content(user_id: str, session_id: str) -> tuple[str, tuple[dict[str, str], ...]]:
+    with _session_persistence("History temporarily unavailable") as chat_repo:
+        rows = chat_repo.get_session_messages(user_id=user_id, session_id=session_id)
+        sessions = chat_repo.list_sessions(user_id=user_id) if rows else []
+    if not rows:
+        raise HTTPException(404, "Session not found")
+    title = next((item.get("title") for item in sessions if item.get("session_id") == session_id), None)
+    return share_preview(title or "Shared conversation", rows, get_pii_vault())
+
+
+@app.post("/api/history/sessions/{session_id}/share/preview", response_model=SessionSharePreview)
+async def preview_share_link(session_id: str, response: Response, user: dict = Depends(require_user)):
+    user_id = user["uid"]
+    title, messages = _share_content(user_id, session_id)
+    approval = _approvals.issue(**_approval_fields(user_id, "share", session_id, [title, messages]))
+    response.headers["Cache-Control"] = "no-store"
+    return SessionSharePreview(approval_id=approval.approval_id, title=title, messages=list(messages))
 
 
 @app.post("/api/history/sessions/{session_id}/share", response_model=SessionShareCreateResponse)
-async def create_share_link(
-    session_id: str,
-    request: Request,
-    user: dict = Depends(verify_token),
-):
-    """Create a signed public share link for a user-owned chat session."""
-    user_id = get_required_user_id(user)
-
-    try:
-        chat_repo = get_chat_repo()
-        rows = chat_repo.get_session_messages(user_id=user_id, session_id=session_id)
-        if not rows:
-            raise HTTPException(status_code=404, detail="Session not found")
-
-        share_id = _create_share_id(user_id=user_id, session_id=session_id)
-        base_url = _derive_app_public_base_url(request)
-        if not base_url:
-            raise HTTPException(status_code=500, detail="Unable to derive public base URL")
-
-        share_url = f"{base_url}/shared/{share_id}"
-        exp_ts = _decode_share_id(share_id).get("exp")
-        expires_at = datetime.fromtimestamp(int(exp_ts)).isoformat() if exp_ts else None
-        return SessionShareCreateResponse(
-            share_id=share_id,
-            share_url=share_url,
-            expires_at=expires_at,
+async def create_share_link(session_id: str, request: ApprovalRequest, response: Response, user: dict = Depends(require_user)):
+    base_url = _derive_app_public_base_url()
+    if not base_url:
+        raise HTTPException(503, "Sharing requires a configured public app URL")
+    user_id = user["uid"]
+    title, messages = _share_content(user_id, session_id)
+    _consume_approval(request.approval_id, _approval_fields(user_id, "share", session_id, [title, messages]))
+    now = datetime.now(timezone.utc)
+    with _session_persistence("Shared conversation could not be saved") as chat_repo:
+        share_id = ShareService(chat_repo, clock=now.timestamp).publish(
+            user_id, title, messages, session_id=session_id,
         )
-    except EnvironmentError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to create share link: {exc}")
+    response.headers["Cache-Control"] = "no-store"
+    return SessionShareCreateResponse(
+        share_id=share_id,
+        share_url=f"{base_url}/shared/{share_id}",
+        expires_at=(now + timedelta(seconds=SHARE_TTL_SECONDS)).isoformat(),
+    )
+
+
+@app.delete("/api/shared/{share_id}", status_code=204)
+async def revoke_shared_session(share_id: str, user: dict = Depends(require_user)):
+    with _session_persistence("Sharing temporarily unavailable") as chat_repo:
+        removed = ShareService(chat_repo).revoke(user["uid"], share_id)
+    if not removed:
+        raise HTTPException(404, "Shared conversation not found")
 
 
 @app.get("/api/shared/{share_id}", response_model=SharedSessionPayload)
-async def get_shared_session(share_id: str):
-    """Read a shared chat session without authentication using signed link token."""
-    decoded = _decode_share_id(share_id)
-    user_id = str(decoded["uid"])
-    session_id = str(decoded["sid"])
+async def get_shared_session(share_id: str, response: Response):
+    with _session_persistence("Sharing temporarily unavailable") as chat_repo:
+        snapshot = ShareService(chat_repo).open(share_id)
+    if snapshot is None:
+        raise HTTPException(404, "Shared conversation not found")
+    response.headers["Cache-Control"] = "no-store"
+    return SharedSessionPayload(
+        title=snapshot["title"],
+        messages=snapshot["messages"],
+        expires_at=datetime.fromtimestamp(snapshot["expires_at"], timezone.utc).isoformat(),
+    )
 
-    try:
-        chat_repo = get_chat_repo()
-        sessions = chat_repo.list_sessions(user_id=user_id)
-        session_meta = next((item for item in sessions if item.get("session_id") == session_id), None)
-        if not session_meta:
-            raise HTTPException(status_code=404, detail="Shared session not found")
-
-        rows = chat_repo.get_session_messages(user_id=user_id, session_id=session_id)
-        if not rows:
-            raise HTTPException(status_code=404, detail="Shared session not found")
-
-        return SharedSessionPayload(
-            session_id=session_id,
-            title=str(session_meta.get("title") or "Shared Conversation").strip() or "Shared Conversation",
-            messages=[SessionMessage(**item) for item in rows],
-            created_at=str(session_meta.get("created_at") or ""),
-            updated_at=str(session_meta.get("updated_at") or ""),
-        )
-    except EnvironmentError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch shared session: {exc}")
 
 if __name__ == "__main__":
     host = os.getenv("BACKEND_HOST", "0.0.0.0")
     port = int(os.getenv("BACKEND_PORT", "8001"))
-    uvicorn.run(app, host=host, port=port)
+    uvicorn.run(app, host=host, port=port, access_log=False)

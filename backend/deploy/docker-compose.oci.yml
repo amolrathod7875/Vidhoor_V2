@@ -16,10 +16,8 @@ services:
       QDRANT_PREFER_GRPC: "true"
     depends_on:
       - qdrant
-    ports:
-      - "8001:8000"
     volumes:
-      - ../data:/app/data:ro
+      - ../public_legal:/app/public_legal:ro
       - ../wallet:/app/wallet:ro
       - ../vidhoor-7875-firebase-adminsdk-fbsvc-ec13a1c8ac.json:/app/vidhoor-7875-firebase-adminsdk-fbsvc-ec13a1c8ac.json:ro
 
@@ -41,8 +39,12 @@ services:
       - backend
     ports:
       - "80:80"
+      - "443:443"
     volumes:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ${VIDHOOR_TLS_DIR:?Set VIDHOOR_TLS_DIR to the folder with fullchain.pem and privkey.pem}:/etc/nginx/tls:ro
+      - acme_webroot:/var/www/acme:ro
 
 volumes:
+  acme_webroot:
   qdrant_data:

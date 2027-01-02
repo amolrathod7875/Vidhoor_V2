@@ -1,207 +1,147 @@
-"""Run evaluation queries against the backend API and compute accuracy metrics."""
+"""Score legal workflow replay without reading credentials or making network calls."""
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import json
-import sys
-from datetime import datetime
 from pathlib import Path
+import re
 from typing import Any
 
-import requests
+DEFAULT_REPLAY = Path(__file__).with_name("eval_replay.json")
 
-ROOT = Path(__file__).resolve().parents[1]
-LOG_DIR = Path(__file__).resolve().parent / "test_logs"
-CASES_PATH = Path(__file__).resolve().parent / "eval_cases.json"
-
-
-def _normalize_ref(value: str) -> str:
-    cleaned = value.lower()
-    for token in ("section", "sec", "article", "art"):
-        cleaned = cleaned.replace(token, "")
-    cleaned = "".join(ch for ch in cleaned if ch.isalnum())
-    return cleaned.upper()
-
-
-def _extract_refs_from_snippet(snippet: str) -> set[str]:
-    if not snippet:
-        return set()
-    refs = set()
-    for token in snippet.split():
-        norm = _normalize_ref(token)
-        if norm and any(ch.isdigit() for ch in norm):
-            refs.add(norm)
-    return refs
+_ACT_NAMES = {
+    "bns": "bharatiyanyayasanhita",
+    "bnss": "bharatiyanagariksurakshasanhita",
+    "bsa": "bharatiyasakshyaadhiniyam",
+    "ipc": "indianpenalcode",
+    "constitution": "constitutionofindia",
+    "itact": "informationtechnologyact2000",
+    "itact2000": "informationtechnologyact2000",
+    "informationtechnologyact": "informationtechnologyact2000",
+}
+_EXPECTED_STATUSES = {"grounded", "insufficient_evidence", "retrieval_unavailable", "verification_unavailable"}
 
 
-def _normalize_act(value: str) -> str:
-    return "".join(ch for ch in value.lower() if ch.isalnum())
+def _act(value: str) -> str:
+    name = re.sub(r"[^a-z0-9]", "", value.casefold().removesuffix(".pdf"))
+    return _ACT_NAMES.get(name, name)
 
 
-def _act_aliases(value: str) -> list[str]:
-    normalized = _normalize_act(value)
-    if not normalized:
-        return []
+def _reference(value: str) -> str:
+    reference = re.sub(r"^(?:section|sec\.?|article|art\.?)\s+", "", value.strip(), flags=re.I)
+    return re.sub(r"\s+", "", reference).casefold()
 
-    mapping = {
-        "bharatiyanyayasanhita": ["bharatiyanyayasanhita", "bns"],
-        "bharatiyanagariksurakshasanhita": ["bharatiyanagariksurakshasanhita", "bnss"],
-        "bharatiyasakshyaadhiniyam": ["bharatiyasakshyaadhiniyam", "bsa"],
-        "constitutionofindia": ["constitutionofindia", "constitution"],
-        "informationtechnologyact2000": ["informationtechnologyact2000", "informationtechnologyact", "itact", "itact2000"],
-        "ipc": ["ipc", "indianpenalcode"],
+
+def _citation_matches(citation: dict[str, Any], act: str, reference: str, version: str | None) -> bool:
+    labels = [citation.get("title"), citation.get("source"), citation.get("act")]
+    sources = {_act(label) for label in labels if isinstance(label, str)}
+    label = citation.get("section") or citation.get("article")
+    return (
+        act in sources
+        and isinstance(label, str)
+        and _reference(label) == reference
+        and (version is None or citation.get("version") == version)
+    )
+
+
+def _score(case: dict[str, Any], body: Any) -> dict[str, Any]:
+    if not isinstance(body, dict):
+        raise ValueError("Expected a response object")
+    status = body.get("legal_status")
+    citations = body.get("citations")
+    if not isinstance(status, str) or status not in _EXPECTED_STATUSES:
+        raise ValueError("Missing or invalid legal status")
+    if not isinstance(citations, list) or any(not isinstance(item, dict) for item in citations):
+        raise ValueError("Invalid citation list")
+    text = body.get("response")
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("Missing response text")
+
+    expected = case["expected_status"]
+    pairs = [
+        (_act(item["act"]), _reference(item["reference"]), item.get("version"))
+        for item in case.get("expected_evidence", [])
+    ]
+    hits = [
+        any(_citation_matches(citation, act, ref, version) for citation in citations)
+        for act, ref, version in pairs
+    ]
+    relevant = sum(
+        any(_citation_matches(citation, act, ref, version) for act, ref, version in pairs)
+        for citation in citations
+    )
+    return {
+        "status": status,
+        "expected_status": expected,
+        "precision": relevant / len(citations) if citations else (0.0 if pairs else None),
+        "recall": sum(hits) / len(hits) if hits else None,
+        "passed": status == expected and all(hits) and relevant == len(citations),
     }
 
-    for key, aliases in mapping.items():
-        if normalized == key:
-            return aliases
 
-    return [normalized]
+def evaluate(cases: list[dict[str, Any]], respond: Callable[[dict[str, Any]], Any]) -> dict[str, Any]:
+    if not cases:
+        raise ValueError("Evaluation requires at least one case")
+    ids = [case["id"] for case in cases]
+    if len(set(ids)) != len(ids):
+        raise ValueError("Case IDs must be unique")
 
-
-def _is_clarify(response_text: str, citations: list[dict[str, Any]]) -> bool:
-    text = (response_text or "").strip().lower()
-    if citations:
-        return False
-    if text.endswith("?"):
-        return True
-    return text.startswith("please") or "clarify" in text or "specify" in text
-
-
-def _match_expected_sections(citations: list[dict[str, Any]], expected_sections: list[str]) -> dict[str, Any]:
-    expected_norm = [_normalize_ref(item) for item in expected_sections if item]
-    if not expected_norm:
-        return {"precision": None, "recall": None, "matched": []}
-
-    matched_sections = set()
-    hit_count = 0
-    for citation in citations:
-        section = _normalize_ref(str(citation.get("section") or ""))
-        snippet = str(citation.get("snippet") or "")
-        snippet_refs = _extract_refs_from_snippet(snippet)
-        citation_refs = {section} | snippet_refs
-        if any(ref in expected_norm for ref in citation_refs if ref):
-            hit_count += 1
-            matched_sections.update(ref for ref in citation_refs if ref in expected_norm)
-
-    precision = hit_count / len(citations) if citations else 0.0
-    recall = len(matched_sections) / len(expected_norm)
-    return {"precision": precision, "recall": recall, "matched": sorted(matched_sections)}
-
-
-def _match_expected_act(citations: list[dict[str, Any]], expected_act: str) -> bool | None:
-    if not expected_act:
-        return None
-    expected_aliases = _act_aliases(expected_act)
-    if not expected_aliases:
-        return None
-
-    for citation in citations:
-        haystack = " ".join(
-            [
-                str(citation.get("title") or ""),
-                str(citation.get("source") or ""),
-                str(citation.get("doc_id") or ""),
-            ]
-        )
-        normalized_haystack = _normalize_act(haystack)
-        if any(alias in normalized_haystack for alias in expected_aliases):
-            return True
-    return False
-
-
-def _load_cases() -> list[dict[str, Any]]:
-    return json.loads(CASES_PATH.read_text(encoding="utf-8"))
-
-
-def _write_log(payload: dict[str, Any]) -> Path:
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-    target = LOG_DIR / f"eval_results_{stamp}.json"
-    target.write_text(json.dumps(payload, ensure_ascii=True, indent=2), encoding="utf-8")
-    return target
-
-
-def run_eval(base_url: str, token: str | None, timeout: float) -> int:
-    cases = _load_cases()
-    results: list[dict[str, Any]] = []
-
+    results = []
     for case in cases:
-        payload = {
-            "message": case["query"],
-            "session_id": f"eval_{case['id']}",
-            "is_temporary_chat": True,
-        }
-        headers = {"Content-Type": "application/json"}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
+        expected = case["expected_status"]
+        evidence = case.get("expected_evidence", [])
+        if expected not in _EXPECTED_STATUSES or (expected == "grounded") != bool(evidence):
+            raise ValueError(f"Invalid expected status or evidence for {case['id']}")
+        language = case.get("language", "unspecified")
+        try:
+            outcome = _score(case, respond(case))
+        except Exception as exc:
+            outcome = {"passed": False, "error": type(exc).__name__, "expected_status": expected}
+        results.append({"id": case["id"], "language": language, **outcome})
 
-        response = requests.post(
-            f"{base_url}/api/chat",
-            json=payload,
-            headers=headers,
-            timeout=timeout,
-        )
-        response.raise_for_status()
-        body = response.json()
-
-        citations = body.get("citations") or []
-        response_text = body.get("response") or ""
-        expected_sections = case.get("expected_sections") or []
-        expected_act = case.get("expected_act") or ""
-
-        section_match = _match_expected_sections(citations, expected_sections)
-        act_match = _match_expected_act(citations, expected_act)
-        clarify = _is_clarify(response_text, citations)
-        expect_clarify = bool(case.get("expect_clarify"))
-
-        results.append(
-            {
-                "id": case["id"],
-                "query": case["query"],
-                "response": response_text,
-                "citations": citations,
-                "precision": section_match["precision"],
-                "recall": section_match["recall"],
-                "matched_sections": section_match["matched"],
-                "act_match": act_match,
-                "clarify_detected": clarify,
-                "clarify_expected": expect_clarify,
-                "clarify_correct": clarify == expect_clarify,
-            }
-        )
-
-    precision_vals = [r["precision"] for r in results if r["precision"] is not None]
-    recall_vals = [r["recall"] for r in results if r["recall"] is not None]
-    act_vals = [r["act_match"] for r in results if r["act_match"] is not None]
-    clarify_vals = [r["clarify_correct"] for r in results]
-
-    summary = {
-        "precision_avg": sum(precision_vals) / len(precision_vals) if precision_vals else None,
-        "recall_avg": sum(recall_vals) / len(recall_vals) if recall_vals else None,
-        "act_match_rate": sum(1 for v in act_vals if v) / len(act_vals) if act_vals else None,
-        "clarify_accuracy": sum(1 for v in clarify_vals if v) / len(clarify_vals) if clarify_vals else None,
-        "total_cases": len(results),
+    languages: dict[str, dict[str, int]] = {}
+    for result in results:
+        group = languages.setdefault(result["language"], {"cases": 0, "passed": 0})
+        group["cases"] += 1
+        group["passed"] += int(result["passed"])
+    passed = sum(result["passed"] for result in results)
+    return {
+        "summary": {
+            "total_cases": len(results),
+            "passed": passed,
+            "failed": len(results) - passed,
+            "errors": sum("error" in result for result in results),
+            "by_language": languages,
+        },
+        "results": results,
     }
 
-    report = {"summary": summary, "results": results}
-    log_path = _write_log(report)
 
-    print(json.dumps(summary, indent=2))
-    print(f"\nDetailed results saved to: {log_path}")
-    return 0
+def run_replay(path: Path, output: Path | None = None) -> int:
+    fixture = json.loads(path.read_text(encoding="utf-8"))
+    report = evaluate(fixture["cases"], lambda case: fixture["responses"][case["id"]])
+    report["dataset"] = fixture["dataset"]
+    rendered = json.dumps(report, ensure_ascii=False, indent=2)
+    if output is None:
+        print(rendered)
+    else:
+        output.write_text(rendered + "\n", encoding="utf-8")
+        print(json.dumps(report["summary"], ensure_ascii=False))
+    return int(report["summary"]["failed"] > 0)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--base-url", default="http://127.0.0.1:8001")
-    parser.add_argument("--token", default="")
-    parser.add_argument("--timeout", type=float, default=180)
-    args = parser.parse_args()
-
-    token = args.token.strip() or None
-    return run_eval(args.base_url.rstrip("/"), token, args.timeout)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--replay", type=Path, default=DEFAULT_REPLAY)
+    parser.add_argument("--output", type=Path)
+    options = parser.parse_args()
+    try:
+        return run_replay(options.replay, options.output)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"Unable to evaluate replay ({type(exc).__name__})")
+        return 2
 
 
 if __name__ == "__main__":
